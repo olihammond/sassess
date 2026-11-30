@@ -47,10 +47,12 @@ body {
 h1 { font-size: 1.65rem; margin: 0 0 0.25rem; }
 h2 { font-size: 1.15rem; margin: 2rem 0 0.6rem; border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
 .meta { color: var(--muted); font-size: 0.9rem; margin-bottom: 1.25rem; }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem; margin: 1rem 0 1.5rem; }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 0.95rem; }
-.card .label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.cards { display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(110px, 0.9fr) minmax(110px, 0.9fr) minmax(135px, 1fr); gap: 0.75rem; margin: 1rem 0 1.5rem; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 0.95rem; min-width: 0; }
+.card .label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
 .card .val { font-size: 1.2rem; font-weight: 600; margin-top: 0.15rem; }
+.card.model-card .val { font-size: 1.05rem; overflow-wrap: anywhere; }
+.card.model-card .val code { padding: 0; background: transparent; font-size: 0.95em; }
 .badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
 .badge.good { background: #dafbe1; color: var(--good); }
 .badge.acceptable { background: #fff8c5; color: var(--warn); }
@@ -272,7 +274,7 @@ def _render_single_html(
   )
 
   sections: list[str] = [
-    f"<h1>SANS Assessment: {_esc(source_name)}</h1>",
+    f"<h1>sassess report: {_esc(source_name)}</h1>",
     f"<div class=meta>{state.data_info.get('points_active', '—')} points · Q = {_esc(q_text)}"
     + (
       f" · LLM: <code>{_esc(llm_model)}</code>"
@@ -289,7 +291,7 @@ def _render_single_html(
   # KPI cards
   sections.append(
     "<div class=cards>"
-    f"<div class=card><div class=label>Best Model</div><div class=val><code>{_esc(state.current_expression or '—')}</code></div></div>"
+    f"<div class='card model-card'><div class=label>Best Model</div><div class=val><code>{_esc(state.current_expression or '—')}</code></div></div>"
     f"<div class=card><div class=label>Reduced χ²</div><div class=val>{_esc(_fmt(stats.get('reduced_chisq')))}</div></div>"
     f"<div class=card><div class=label>Verdict</div><div class=val>{_badge(diag.get('verdict'))}</div></div>"
     f"<div class=card><div class=label>Free Params / Points</div><div class=val>{_esc(stats.get('n_free', '—'))} / {_esc(stats.get('n_points', '—'))}</div></div>"
@@ -387,7 +389,7 @@ def _render_single_html(
   return (
     "<!doctype html><html lang=en><head><meta charset=utf-8>"
     f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-    f"<title>SANS Assessment: {_esc(source_name)}</title>"
+    f"<title>sassess report: {_esc(source_name)}</title>"
     f"<style>{_CSS}</style></head><body>" + "\n".join(sections) + "</body></html>"
   )
 
@@ -404,7 +406,7 @@ def _render_single_markdown(
   stats = fit.get("statistics") or {}
   diag = fit.get("diagnostics") or {}
   lines = [
-    f"# SANS Assessment: {source_name}",
+    f"# sassess report: {source_name}",
     "",
     f"- **Best model:** `{state.current_expression or 'none'}`",
     f"- **Reduced χ²:** {_fmt(stats.get('reduced_chisq'))} ({diag.get('verdict', '—')})",
@@ -505,7 +507,7 @@ def write_series_report(
 
   winner = summary.get("best_fit") or {}
   sections = [
-    f"<h1>Joint SANS Series Assessment ({len(series.files)} curves)</h1>",
+    f"<h1>sassess series report ({len(series.files)} curves)</h1>",
     f"<div class=meta>Reference curve: <code>{_esc(series.reference_label)}</code>"
     + (f" · LLM: <code>{_esc(llm_model)}</code>" if llm_model else "")
     + "</div>",
@@ -517,7 +519,7 @@ def write_series_report(
 
   sections.append(
     "<div class=cards>"
-    f"<div class=card><div class=label>Best Joint Model</div><div class=val><code>{_esc(series.best_model or '—')}</code></div></div>"
+    f"<div class='card model-card'><div class=label>Best Joint Model</div><div class=val><code>{_esc(series.best_model or '—')}</code></div></div>"
     f"<div class=card><div class=label>Joint χ²/dof</div><div class=val>{_esc(_fmt(winner.get('reduced_chisq')))}</div></div>"
     f"<div class=card><div class=label>Verdict</div><div class=val>{_badge(winner.get('verdict'))}</div></div>"
     f"<div class=card><div class=label>Curves</div><div class=val>{len(series.files)}</div></div>"
@@ -581,14 +583,14 @@ def write_series_report(
   html_path = out_dir / "report.html"
   html_path.write_text(
     "<!doctype html><html lang=en><head><meta charset=utf-8>"
-    "<title>Joint SANS Series Assessment</title>"
+    "<title>sassess series report</title>"
     f"<style>{_CSS}</style></head><body>{''.join(sections)}</body></html>",
     encoding="utf-8",
   )
   files["report_html"] = html_path
 
   md_lines = [
-    f"# Joint SANS Series Assessment ({len(series.files)} curves)",
+    f"# sassess series report ({len(series.files)} curves)",
     "",
     f"- **Best joint model:** `{series.best_model or 'none'}`",
     f"- **Joint χ²/dof:** {_fmt(winner.get('reduced_chisq'))} ({winner.get('verdict', '—')})",

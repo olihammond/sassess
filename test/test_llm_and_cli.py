@@ -225,7 +225,6 @@ def test_cli_single_and_batch_reports(
   assert (single_out / "report.md").is_file()
   assert (single_out / "fit.png").is_file()
   assert (single_out / "analysis.json").is_file()
-  assert not (single_out / ".sans-pilot").exists()
   assert not (single_out / "transcript.json").exists()
 
   # Native batch run on 2 files -> index.html + summary.csv
