@@ -72,6 +72,26 @@ def test_config_toml_and_auto_detect(
 
 def test_llm_parsing_and_number_check() -> None:
   assert strip_thinking("<think>scratchpad</think>\nFinal answer.") == "Final answer."
+  assert (
+    strip_thinking(
+      '<|start|>assistant<|channel|>commentary to=functions.run_fit<|constrain|>json<|message|>{"method":"lm"}'
+    )
+    == ""
+  )
+  assert (
+    strip_thinking(
+      "<|channel|>analysis<|message|>thinking<|end|><|channel|>final<|message|>Clean summary.<|return|>"
+    )
+    == "Clean summary."
+  )
+  harmony_calls = parse_tool_calls(
+    {
+      "content": '<|start|>assistant<|channel|>commentary to=functions.run_fit<|constrain|>json<|message|>{"method":"lm"}'
+    }
+  )
+  assert len(harmony_calls) == 1
+  assert harmony_calls[0]["name"] == "run_fit"
+  assert harmony_calls[0]["arguments"] == {"method": "lm"}
   calls = parse_tool_calls(
     {
       "content": '<think>hmm</think>\n```json\n{"name": "run_fit", "arguments": {"method": "lm"}}\n```'
@@ -192,6 +212,152 @@ def test_direct_in_process_llm_refinement_and_circuit_breaker(
   assert loop_out.note is not None
   assert "3 times" in loop_out.note
   assert loop_out.interpretation == "Done."
+
+  # 3. Three legitimate refinements each followed by run_fit(lm) must NOT trip the circuit breaker
+  refinement_turns = [
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "r1",
+          "type": "function",
+          "function": {
+            "name": "set_polydispersity",
+            "arguments": '{"parameter":"radius","width":0.05,"vary":true}',
+          },
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "r2",
+          "type": "function",
+          "function": {"name": "run_fit", "arguments": '{"method":"lm"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "r3",
+          "type": "function",
+          "function": {
+            "name": "set_model",
+            "arguments": '{"model":"sphere","structure_factor":"hardsphere"}',
+          },
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "r4",
+          "type": "function",
+          "function": {"name": "run_fit", "arguments": '{"method":"lm"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "r5",
+          "type": "function",
+          "function": {
+            "name": "set_polydispersity",
+            "arguments": '{"parameter":"radius","width":0.05,"vary":true}',
+          },
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "r6",
+          "type": "function",
+          "function": {"name": "run_fit", "arguments": '{"method":"lm"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "content": "Three distinct refinements all completed cleanly.",
+    },
+  ]
+
+  def multi_refine_handler(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": refinement_turns.pop(0)}]})
+
+  multi_out = refine_fit(
+    state,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1", max_steps=12),
+    transport=_mock_transport(multi_refine_handler),
+  )
+  assert multi_out.note is None
+  assert multi_out.interpretation == "Three distinct refinements all completed cleanly."
+  assert not state.unfitted_changes
+
+  # 4. If tools are disabled (circuit breaker) with unfitted_changes still pending,
+  # accept the final interpretation instead of demanding run_fit without tools.
+  state.set_polydispersity("radius", width=0.08, vary=True)
+  assert state.unfitted_changes
+  stopped_calls = 0
+
+  def stopped_with_unfitted_handler(request: httpx.Request) -> httpx.Response:
+    nonlocal stopped_calls
+    stopped_calls += 1
+    body = json.loads(request.content)
+    if "tools" not in body:
+      return httpx.Response(
+        200,
+        json={
+          "choices": [
+            {
+              "message": {
+                "role": "assistant",
+                "content": "Coherent final interpretation after stop.",
+              }
+            }
+          ]
+        },
+      )
+    return httpx.Response(
+      200,
+      json={
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": f"bad_{stopped_calls}",
+                  "type": "function",
+                  "function": {
+                    "name": "set_parameter",
+                    "arguments": '{"name":"nonexistent_param","value":1}',
+                  },
+                }
+              ],
+            }
+          }
+        ]
+      },
+    )
+
+  stopped_out = refine_fit(
+    state,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1", max_steps=8),
+    transport=_mock_transport(stopped_with_unfitted_handler),
+  )
+  assert stopped_out.interpretation == "Coherent final interpretation after stop."
+  assert not any(
+    "Call run_fit now" in str(m.get("content") or "") for m in stopped_out.transcript
+  )
 
 
 def _write_csv(path: Path, seed: int) -> Path:

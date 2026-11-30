@@ -186,19 +186,37 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOL_DEFINITIONS)
+_MUTATING_TOOLS = frozenset(
+  {"select_candidate", "set_model", "set_parameter", "set_polydispersity"}
+)
 
 _TEXT_TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_HARMONY_TOOL_CALL = re.compile(
+  r"to=functions\.([a-zA-Z0-9_]+).*?<\|message\|>\s*(\{.*?\})(?:\s*<\|(?:call|end|return)\|>|$)",
+  re.DOTALL,
+)
 _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
 _THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|$)\s*", re.DOTALL | re.IGNORECASE)
+_HARMONY_FINAL = re.compile(r".*<\|channel\|>final<\|message\|>", re.DOTALL)
+_HARMONY_NON_FINAL = re.compile(
+  r"(?:<\|start\|>assistant)?<\|channel\|>(?:analysis|commentary).*?(?:<\|(?:end|call|return)\|>|$)",
+  re.DOTALL,
+)
+_HARMONY_TOKEN = re.compile(r"<\|[a-z_]+\|>")
 
 
 def strip_thinking(text: str) -> str:
-  """Remove <think>...</think> reasoning blocks emitted by local reasoning models."""
-  return _THINK_BLOCK.sub("", text).strip()
+  """Remove <think> blocks and leaked Harmony channel/tool control tokens."""
+  cleaned = _THINK_BLOCK.sub("", text)
+  if "<|channel|>final<|message|>" in cleaned:
+    cleaned = _HARMONY_FINAL.sub("", cleaned)
+  cleaned = _HARMONY_NON_FINAL.sub("", cleaned)
+  cleaned = _HARMONY_TOKEN.sub("", cleaned)
+  return cleaned.strip()
 
 
 def parse_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
-  """Parse tool calls from OpenAI tool_calls, <tool_call>, fenced JSON, or bare JSON."""
+  """Parse tool calls from OpenAI tool_calls, <tool_call>, Harmony, fenced JSON, or bare JSON."""
   calls: list[dict[str, Any]] = []
   for index, call in enumerate(message.get("tool_calls") or []):
     fn = call.get("function") or {}
@@ -215,6 +233,18 @@ def parse_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
   content = message.get("content")
   if not isinstance(content, str):
     return []
+  for name, args_text in _HARMONY_TOOL_CALL.findall(content):
+    if name in TOOL_NAMES:
+      try:
+        args = json.loads(args_text)
+      except json.JSONDecodeError:
+        args = args_text
+      calls.append(
+        {"id": f"harmony_call_{len(calls)}", "name": name, "arguments": args}
+      )
+  if calls:
+    return calls
+
   cleaned = strip_thinking(content)
   candidates = _TEXT_TOOL_CALL.findall(cleaned)
   if not candidates:
@@ -391,6 +421,7 @@ def refine_fit(
   steps = 0
   reminded_unfitted = False
   seen_calls: dict[str, int] = {}
+  mutation_revision = 0
   consecutive_errors = 0
 
   with httpx.Client(
@@ -436,7 +467,12 @@ def refine_fit(
 
       calls = [] if final_turn or not use_tools else parse_tool_calls(message)
       if not calls:
-        if state.unfitted_changes and not reminded_unfitted and not final_turn:
+        if (
+          state.unfitted_changes
+          and not reminded_unfitted
+          and not final_turn
+          and use_tools
+        ):
           reminded_unfitted = True
           messages.append(message)
           messages.append(
@@ -474,7 +510,11 @@ def refine_fit(
           result_text = json.dumps({"error": f"Tool '{tool_name}' is not available."})
           consecutive_errors += 1
         else:
-          sig = f"{tool_name}:{json.dumps(decoded, sort_keys=True, default=str)}"
+          args_json = json.dumps(decoded, sort_keys=True, default=str)
+          if tool_name in _MUTATING_TOOLS:
+            sig = f"{state.current_expression}:{tool_name}:{args_json}"
+          else:
+            sig = f"{tool_name}:{args_json}@rev{mutation_revision}"
           seen_calls[sig] = seen_calls.get(sig, 0) + 1
           if seen_calls[sig] >= 3:
             note = f"Stopped LLM tool loop after repeating {tool_name} 3 times."
@@ -487,6 +527,8 @@ def refine_fit(
               result_obj = dispatch_tool(state, tool_name, decoded)
               result_text = json.dumps(result_obj, ensure_ascii=False, default=str)
               consecutive_errors = 0
+              if tool_name in _MUTATING_TOOLS:
+                mutation_revision += 1
             except Exception as exc:
               result_text = json.dumps({"error": str(exc)[:600]})
               consecutive_errors += 1
