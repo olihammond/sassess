@@ -28,6 +28,7 @@ INSTALL_HINT = (
 
 _CACHED_SESSION: Any = None
 _CACHED_GUESSER: Any = None
+_DATASET_COUNTER = 0
 
 
 class GuessUnavailable(RuntimeError):
@@ -76,7 +77,7 @@ def _number(value: Any) -> Any:
   return value
 
 
-def _sassafras_dataset(data: Any) -> Any:
+def _sassafras_dataset(data: Any, *, dataset_id: str) -> Any:
   """Copy active points of a Data1D into a Sassafras Dataset."""
   from sassafras.backend import Dataset  # pyright: ignore[reportMissingImports]
 
@@ -102,7 +103,7 @@ def _sassafras_dataset(data: Any) -> Any:
     floor = max(float(np.median(abs_i)) * 1e-3, 1e-30)
     sigma = ASSUMED_RELATIVE_UNCERTAINTY * np.maximum(abs_i, floor)
   return Dataset(
-    id="d1",
+    id=dataset_id,
     label="sassess",
     source="local:sassess",
     q=q_clean,
@@ -141,6 +142,26 @@ def _get_guesser() -> tuple[Any, Any]:
   return _CACHED_SESSION, _CACHED_GUESSER
 
 
+def _release_dataset(session: Any, dataset_id: str) -> None:
+  """Drop a finished dataset and its Q-grid calculators while keeping compiled kernels."""
+  lock = getattr(session, "lock", None)
+
+  def _evict() -> None:
+    session.datasets.pop(dataset_id, None)
+    calculators = getattr(session, "_calculators", None)
+    if isinstance(calculators, dict):
+      for key in [
+        k for k in calculators if isinstance(k, tuple) and k[:1] == (dataset_id,)
+      ]:
+        calculators.pop(key, None)
+
+  if lock is not None:
+    with lock:
+      _evict()
+  else:
+    _evict()
+
+
 def suggest_models(
   data: Any,
   *,
@@ -150,6 +171,7 @@ def suggest_models(
   usable: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
   """Rank models against the Sassafras curve library and derive starting values."""
+  global _DATASET_COUNTER
   status = guess_status()
   if not status["available"]:
     raise GuessUnavailable(status["reason"])
@@ -157,68 +179,73 @@ def suggest_models(
   from sassafras.backend import UserError  # pyright: ignore[reportMissingImports]
 
   session, guesser = _get_guesser()
-  dataset = _sassafras_dataset(data)
+  _DATASET_COUNTER += 1
+  dataset_id = f"d{_DATASET_COUNTER}"
+  dataset = _sassafras_dataset(data, dataset_id=dataset_id)
   session.datasets[dataset.id] = dataset
   try:
-    ranked = guesser.suggest(
-      {"dataset": dataset.id, "top": int(top), "with_values": False}
-    )
-  except UserError as exc:
-    raise ValueError(str(exc)) from exc
+    try:
+      ranked = guesser.suggest(
+        {"dataset": dataset.id, "top": int(top), "with_values": False}
+      )
+    except UserError as exc:
+      raise ValueError(str(exc)) from exc
 
-  suggestions: list[dict[str, Any]] = []
-  with_values = 0
-  for entry in ranked["suggestions"]:
-    suggestion: dict[str, Any] = {
-      "model": entry["form"],
-      "structure_factor": entry["structure_factor"],
-      "expression": entry["model"],
-      "library_chisq_n": _number(entry["chisq_n"]),
-      "relative_score": _number(entry["weight"]),
-      "loadable": bool(entry["loadable"]),
-    }
-    if entry.get("reason"):
-      suggestion["note"] = entry["reason"]
-    if suggestion["loadable"] and usable is not None and not usable(entry["model"]):
-      suggestion["loadable"] = False
-      suggestion["note"] = "this model cannot be set up by the fitting engine"
-    if suggestion["loadable"] and with_values < starting_values:
-      with_values += 1
+    suggestions: list[dict[str, Any]] = []
+    with_values = 0
+    for entry in ranked["suggestions"]:
+      suggestion: dict[str, Any] = {
+        "model": entry["form"],
+        "structure_factor": entry["structure_factor"],
+        "expression": entry["model"],
+        "library_chisq_n": _number(entry["chisq_n"]),
+        "relative_score": _number(entry["weight"]),
+        "loadable": bool(entry["loadable"]),
+      }
+      if entry.get("reason"):
+        suggestion["note"] = entry["reason"]
+      if suggestion["loadable"] and usable is not None and not usable(entry["model"]):
+        suggestion["loadable"] = False
+        suggestion["note"] = "this model cannot be set up by the fitting engine"
+      if suggestion["loadable"] and with_values < starting_values:
+        with_values += 1
+        try:
+          values = guesser.starting_values(
+            {
+              "dataset": dataset.id,
+              "model": entry["form"],
+              "structure_factor": entry["structure_factor"],
+            }
+          )
+        except UserError as exc:
+          suggestion["note"] = str(exc)
+        else:
+          suggestion["start"] = _start(values)
+          if values.get("note"):
+            suggestion["note"] = values["note"]
+      suggestions.append(suggestion)
+
+    requested: list[dict[str, Any]] = []
+    for model, structure_factor in also or []:
+      req: dict[str, Any] = {
+        "model": model,
+        "structure_factor": structure_factor,
+        "expression": f"{model}@{structure_factor}" if structure_factor else model,
+      }
       try:
         values = guesser.starting_values(
-          {
-            "dataset": dataset.id,
-            "model": entry["form"],
-            "structure_factor": entry["structure_factor"],
-          }
+          {"dataset": dataset.id, "model": model, "structure_factor": structure_factor}
         )
-      except UserError as exc:
-        suggestion["note"] = str(exc)
+      except Exception as exc:
+        req["note"] = str(exc)[:200]
       else:
-        suggestion["start"] = _start(values)
+        if values.get("params"):
+          req["start"] = _start(values)
         if values.get("note"):
-          suggestion["note"] = values["note"]
-    suggestions.append(suggestion)
-
-  requested: list[dict[str, Any]] = []
-  for model, structure_factor in also or []:
-    req: dict[str, Any] = {
-      "model": model,
-      "structure_factor": structure_factor,
-      "expression": f"{model}@{structure_factor}" if structure_factor else model,
-    }
-    try:
-      values = guesser.starting_values(
-        {"dataset": dataset.id, "model": model, "structure_factor": structure_factor}
-      )
-    except Exception as exc:
-      req["note"] = str(exc)[:200]
-    else:
-      if values.get("params"):
-        req["start"] = _start(values)
-      if values.get("note"):
-        req["note"] = values["note"]
-    requested.append(req)
+          req["note"] = values["note"]
+      requested.append(req)
+  finally:
+    _release_dataset(session, dataset.id)
 
   result_note = (
     {}

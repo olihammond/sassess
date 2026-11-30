@@ -29,10 +29,9 @@ from sassess.ranking import (
 )
 
 
-def _synthetic_sphere_data(n: int = 80) -> Data1D:
+def _synthetic_sphere_data(n: int = 80, radius: float = 50.0) -> Data1D:
   q = np.geomspace(0.005, 0.3, n)
-  r = 50.0
-  qr = q * r
+  qr = q * radius
   ff = 3.0 * (np.sin(qr) - qr * np.cos(qr)) / (qr**3)
   intensity = 10.0 * ff**2 + 0.01
   di = 0.05 * intensity
@@ -161,3 +160,17 @@ def test_plotting_fast_png_svg_and_plotly() -> None:
   assert "plotly" in cdn_html.lower()
   assert html_figures_mode("png") == "image"
   assert html_figures_mode("interactive") == "plotly"
+
+
+def test_guess_sequential_datasets_with_different_lengths_do_not_collide() -> None:
+  from sassess.guess import guess_status, suggest_models
+
+  if not guess_status()["available"]:
+    pytest.skip("Sassafras curve library not available")
+  d1 = _synthetic_sphere_data(n=130, radius=45.0)
+  d2 = _synthetic_sphere_data(n=120, radius=55.0)
+  r1 = suggest_models(d1, top=4, starting_values=4)
+  r2 = suggest_models(d2, top=4, starting_values=4)
+  assert r1["points_used"] == 130
+  assert r2["points_used"] == 120
+  assert r2["suggestions"]
