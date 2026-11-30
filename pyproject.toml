@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sassess"
+version = "0.1.0"
+description = "Rapid automated 1D Small-Angle Scattering assessment with local LLM refinement"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "iquana==0.6.0",
+    "bumps==1.0.3",
+    "sasdata>=0.11",
+    "matplotlib>=3.8",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+# Model suggestions ("Guess") from the Sassafras curve library.
+guess = [
+    "sassafras>=0.7",
+]
+# Optional interactive Plotly HTML reports (--html-figures plotly / plotly-cdn).
+interactive = [
+    "plotly>=6.0",
+]
+dev = [
+    "ruff>=0.14.10",
+    "pyright>=1.1.408",
+    "pytest>=8.0",
+]
+
+[project.scripts]
+sassess = "sassess.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["src", "test"]
+indent-width = 2
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pyright]
+include = ["src", "test"]
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+pythonpath = ["src"]

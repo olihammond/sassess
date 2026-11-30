@@ -1,0 +1,241 @@
+"""Tests for config auto-detection, direct LLM refinement, reports, and CLI."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+
+from sassess.cli import main
+from sassess.config import LLMConfig, detect_local_llm, resolve_llm_config
+from sassess.fitting import AnalysisState
+from sassess.llm import (
+  check_interpretation_numbers,
+  parse_tool_calls,
+  refine_fit,
+  strip_thinking,
+)
+
+
+def _mock_transport(handler: Any) -> httpx.MockTransport:
+  return httpx.MockTransport(handler)
+
+
+def test_config_toml_and_auto_detect(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.delenv("SASSESS_MODEL", raising=False)
+  monkeypatch.delenv("SASSESS_BASE_URL", raising=False)
+  monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+  def models_handler(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/models"):
+      return httpx.Response(
+        200,
+        json={
+          "data": [
+            {"id": "text-embedding-nomic"},
+            {"id": "openai/gpt-oss-20b"},
+          ]
+        },
+      )
+    return httpx.Response(404)
+
+  url, model, provider = detect_local_llm(
+    base_url="http://localhost:1234/v1",
+    transport=_mock_transport(models_handler),
+  )
+  assert url == "http://localhost:1234/v1"
+  assert model == "openai/gpt-oss-20b"
+  assert provider is not None
+
+  cfg_file = tmp_path / "config.toml"
+  cfg_file.write_text(
+    '[llm]\nmodel = "qwen3-14b"\nbase_url = "http://localhost:11434/v1"\n',
+    encoding="utf-8",
+  )
+  resolved = resolve_llm_config(config_path=cfg_file, auto_detect=False)
+  assert resolved.model == "qwen3-14b"
+  assert resolved.base_url == "http://localhost:11434/v1"
+
+  # CLI arg beats config file
+  override = resolve_llm_config(
+    model="custom-model", config_path=cfg_file, auto_detect=False
+  )
+  assert override.model == "custom-model"
+
+
+def test_llm_parsing_and_number_check() -> None:
+  assert strip_thinking("<think>scratchpad</think>\nFinal answer.") == "Final answer."
+  calls = parse_tool_calls(
+    {
+      "content": '<think>hmm</think>\n```json\n{"name": "run_fit", "arguments": {"method": "lm"}}\n```'
+    }
+  )
+  assert len(calls) == 1
+  assert calls[0]["name"] == "run_fit"
+
+  warnings = check_interpretation_numbers(
+    "The fitted sphere radius is 999 Å with scale = 0.01.",
+    {"fitted": {"radius": {"value": 500.0, "stderr": 5.0}}},
+  )
+  assert len(warnings) == 1
+  assert "radius" in warnings[0]
+
+
+def test_direct_in_process_llm_refinement_and_circuit_breaker(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  state = AnalysisState.from_example("sphere")
+  state.run_guided(extra_models="sphere", max_candidates=1, workers=1)
+
+  # 1. Normal tool call -> run_fit -> interpretation
+  turns = [
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "c1",
+          "type": "function",
+          "function": {"name": "get_status", "arguments": "{}"},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "content": "<think>looks great</think>\nSphere model fits well with radius = 500 Å.",
+    },
+  ]
+
+  def chat_handler(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={"choices": [{"message": turns.pop(0)}]})
+
+  outcome = refine_fit(
+    state,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1"),
+    transport=_mock_transport(chat_handler),
+  )
+  assert outcome.steps == 2
+  assert outcome.interpretation is not None
+  assert "Sphere model fits well" in outcome.interpretation
+  assert "<think>" not in outcome.interpretation
+
+  # 2. Circuit breaker stops after 3 repeated identical calls
+  def loop_handler(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    if "tools" not in body:
+      return httpx.Response(
+        200, json={"choices": [{"message": {"role": "assistant", "content": "Done."}}]}
+      )
+    return httpx.Response(
+      200,
+      json={
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "c_loop",
+                  "type": "function",
+                  "function": {"name": "get_status", "arguments": "{}"},
+                }
+              ],
+            }
+          }
+        ]
+      },
+    )
+
+  loop_out = refine_fit(
+    state,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1", max_steps=8),
+    transport=_mock_transport(loop_handler),
+  )
+  assert loop_out.note is not None
+  assert "3 times" in loop_out.note
+  assert loop_out.interpretation == "Done."
+
+
+def _write_csv(path: Path, seed: int) -> Path:
+  q = np.geomspace(0.005, 0.25, 45)
+  r = 40.0 + seed * 5.0
+  qr = q * r
+  ff = 3.0 * (np.sin(qr) - qr * np.cos(qr)) / (qr**3)
+  intensity = 5.0 * ff**2 + 0.02
+  di = 0.05 * intensity
+  lines = ["Q,I,dI"] + [
+    f"{qv:.6g},{iv:.6g},{dv:.6g}" for qv, iv, dv in zip(q, intensity, di, strict=True)
+  ]
+  path.write_text("\n".join(lines), encoding="utf-8")
+  return path
+
+
+def test_cli_single_and_batch_reports(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+
+  # Single example run with compact offline PNG report
+  single_out = tmp_path / "single"
+  rc = main(
+    [
+      "--example",
+      "sphere",
+      "--no-llm",
+      "--extra-models",
+      "sphere",
+      "--workers",
+      "1",
+      "--quiet",
+      "-o",
+      str(single_out),
+    ]
+  )
+  assert rc == 0
+  html_path = single_out / "report.html"
+  assert html_path.is_file()
+  assert html_path.stat().st_size < 300_000  # kilobytes, not 4.9 MB
+  html_text = html_path.read_text(encoding="utf-8")
+  assert "data:image/png;base64," in html_text
+  assert (single_out / "report.md").is_file()
+  assert (single_out / "fit.png").is_file()
+  assert (single_out / "analysis.json").is_file()
+  assert not (single_out / ".sans-pilot").exists()
+  assert not (single_out / "transcript.json").exists()
+
+  # Native batch run on 2 files -> index.html + summary.csv
+  f1 = _write_csv(tmp_path / "sample_A.csv", seed=1)
+  f2 = _write_csv(tmp_path / "sample_B.csv", seed=2)
+  batch_out = tmp_path / "batch"
+  rc = main(
+    [
+      str(f1),
+      str(f2),
+      "--no-llm",
+      "--extra-models",
+      "sphere",
+      "--workers",
+      "1",
+      "--quiet",
+      "-o",
+      str(batch_out),
+    ]
+  )
+  assert rc == 0
+  assert (batch_out / "index.html").is_file()
+  csv_path = batch_out / "summary.csv"
+  assert csv_path.is_file()
+  with csv_path.open(encoding="utf-8") as fh:
+    rows = list(csv.DictReader(fh))
+  assert len(rows) == 2
+  assert {r["sample"] for r in rows} == {"sample_A.csv", "sample_B.csv"}
+  assert all(r["status"] == "ok" for r in rows)
+  assert (batch_out / "sample_A" / "report.html").is_file()
+  assert (batch_out / "sample_B" / "report.html").is_file()

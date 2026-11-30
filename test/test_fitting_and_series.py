@@ -1,0 +1,130 @@
+"""Integration tests for single-curve parallel fitting and joint series fitting."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from iquana import IQuana
+from sasdata.dataloader.data_info import Data1D
+
+from sassess.fitting import AnalysisState, model_info
+from sassess.series import parse_per_file, run_series_analysis
+
+
+def test_guided_single_curve_parallel_and_cached_guess(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  # 1. Parallel candidate fitting (workers=2) on a synthetic 50 Å sphere (Guess off)
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  csv_path = _write_contrast_sphere_csv(
+    tmp_path / "sphere50.csv",
+    radius=50.0,
+    sld_particle=1.0,
+    sld_solvent=6.0,
+    seed=7,
+  )
+  state = AnalysisState.from_file(csv_path)
+  res = state.run_guided(
+    extra_models="sphere,cylinder",
+    max_candidates=2,
+    workers=2,
+  )
+  assert res["best_model"] == "sphere"
+  fitted = res["fit"]["fitted"]
+  assert 47.0 < fitted["radius"]["value"] < 53.0
+
+  # 2. Real Sassafras curve-library screening on 100nmSpheresNodQ (radius ~ 500 Å)
+  monkeypatch.delenv("SASSESS_GUESS", raising=False)
+  ex_state = AnalysisState.from_example("sphere")
+  ex_res = ex_state.run_guided(max_candidates=2, workers=2)
+  assert ex_res["best_model"] is not None
+  pd = ex_res["fit"]["polydispersity"]
+  for entry in pd.values():
+    assert entry["width"] > 1e-3
+
+
+def test_in_memory_refinement_and_conditional_tracking(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  state = AnalysisState.from_example("sphere")
+  state.run_guided(extra_models="sphere", max_candidates=1, workers=1)
+  assert state.was_refined() is False
+
+  # Fixing a well-determined fitted parameter at its own fitted value flags conditional_on
+  radius_val = state.last_fit["fitted"]["radius"]["value"]  # type: ignore[index]
+  out = state.set_parameter("radius", value=radius_val, vary=False)
+  assert "warning" in out
+  assert "radius" in state.conditional_on
+
+  fit_out = state.run_fit(method="lm")
+  assert "radius" in fit_out["conditional_on"]
+  assert state.was_refined() is True
+
+  # Unfixing clears conditional tracking
+  state.set_parameter("radius", vary=True)
+  assert "radius" not in state.conditional_on
+
+  info = model_info("sphere")
+  assert info["model"] == "sphere"
+  assert any(p["name"] == "radius" for p in info["parameters"])
+
+
+def _write_contrast_sphere_csv(
+  path: Path, *, radius: float, sld_particle: float, sld_solvent: float, seed: int
+) -> Path:
+  q = np.geomspace(0.005, 0.25, 60)
+  fitter = IQuana()
+  fitter.set_data(Data1D(x=q, y=np.ones_like(q), dy=0.05 * np.ones_like(q)))
+  fitter.set_model("sphere")
+  fitter.set_resolution("none")
+  fitter.set_param("scale", value=0.02)
+  fitter.set_param("background", value=0.02)
+  fitter.set_param("radius", value=radius)
+  fitter.set_param("sld", value=sld_particle)
+  fitter.set_param("sld_solvent", value=sld_solvent)
+  theory = np.asarray(fitter.calculate(), dtype=float)
+  rng = np.random.default_rng(seed)
+  di = np.maximum(0.03 * theory, 1e-4)
+  obs = theory + rng.normal(0.0, di)
+  lines = ["Q,I,dI"] + [
+    f"{qv:.6g},{iv:.6g},{dv:.6g}" for qv, iv, dv in zip(q, obs, di, strict=True)
+  ]
+  path.write_text("\n".join(lines), encoding="utf-8")
+  return path
+
+
+def test_series_joint_contrast_variation(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  files = [
+    _write_contrast_sphere_csv(
+      tmp_path / "d2o.csv", radius=45.0, sld_particle=1.2, sld_solvent=6.36, seed=1
+    ),
+    _write_contrast_sphere_csv(
+      tmp_path / "mix.csv", radius=45.0, sld_particle=1.2, sld_solvent=2.5, seed=2
+    ),
+    _write_contrast_sphere_csv(
+      tmp_path / "h2o.csv", radius=45.0, sld_particle=1.2, sld_solvent=-0.56, seed=3
+    ),
+  ]
+  assert parse_per_file("sld_solvent=6.36/2.5/-0.56", 3) == {
+    "sld_solvent": [6.36, 2.5, -0.56]
+  }
+  series = run_series_analysis(
+    files,
+    per_file_parameters="sld_solvent=6.36/2.5/-0.56",
+    extra_models="sphere",
+    max_candidates=1,
+    q_min=0.008,
+    q_max=0.2,
+    workers=1,
+  )
+  assert series.best_model == "sphere"
+  winner = series.to_dict()["best_fit"]
+  assert winner["verdict"] in ("good", "acceptable")
+  assert 40.0 < winner["shared"]["radius"]["value"] < 50.0
+  assert len(series.best_curves) == 3

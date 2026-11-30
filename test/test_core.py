@@ -1,0 +1,163 @@
+"""Unit tests for data loading, diagnostics, ranking, and fast plotting."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from sasdata.dataloader.data_info import Data1D
+
+from sassess.data import (
+  AssessmentError,
+  deserialize_data,
+  drop_points_without_uncertainty,
+  inspect_data,
+  load_example,
+  serialize_data,
+)
+from sassess.diagnostics import assess_fit, describe_features, residual_diagnostics
+from sassess.plotting import (
+  fit_figure_html,
+  html_figures_mode,
+  render_candidates_bytes,
+  render_fit_bytes,
+)
+from sassess.ranking import (
+  parse_fixed_parameters,
+  rank_candidates,
+  scale_limit,
+  split_models,
+)
+
+
+def _synthetic_sphere_data(n: int = 80) -> Data1D:
+  q = np.geomspace(0.005, 0.3, n)
+  r = 50.0
+  qr = q * r
+  ff = 3.0 * (np.sin(qr) - qr * np.cos(qr)) / (qr**3)
+  intensity = 10.0 * ff**2 + 0.01
+  di = 0.05 * intensity
+  return Data1D(x=q, y=intensity, dy=di)
+
+
+def test_drop_points_without_uncertainty_and_roundtrip() -> None:
+  q = np.linspace(0.01, 0.1, 10)
+  i = np.ones(10)
+  di = np.array([0.1, 0.0, -0.1, np.nan, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])
+  raw = Data1D(x=q, y=i, dy=di)
+  cleaned, dropped = drop_points_without_uncertainty(raw)
+  assert len(dropped) == 3
+  assert len(cleaned.x) == 7
+
+  rebuilt = deserialize_data(serialize_data(cleaned))
+  assert np.allclose(rebuilt.x, cleaned.x)
+  assert np.allclose(rebuilt.y, cleaned.y)
+  assert np.allclose(rebuilt.dy, cleaned.dy)
+
+
+def test_load_example_and_describe_features() -> None:
+  data, meta = load_example("sphere")
+  assert meta["kind"] == "example"
+  info = inspect_data(data)
+  assert info["points_active"] > 50
+  assert info["has_intensity_errors"] is True
+  features = describe_features(data)
+  assert "hints" in features
+  assert features["guinier"] is not None
+  assert features["guinier"]["rg_angstrom"] > 0
+
+
+def test_residual_diagnostics_and_verdict() -> None:
+  q = np.geomspace(0.01, 0.2, 60)
+  rng = np.random.default_rng(42)
+  theory = 1.0 / (1.0 + (q * 30.0) ** 2)
+  di = 0.02 * theory
+  obs = theory + rng.normal(0.0, di)
+  res = residual_diagnostics(q, obs, theory, di)
+  assert abs(res["runs_z"]) < 3.0
+
+  diag = assess_fit(
+    {"reduced_chisq": 1.05, "converged": True, "parameters": {}},
+    res,
+    has_uncertainties=True,
+  )
+  assert diag["verdict"] == "good"
+
+  # Systematic residuals downgrade verdict
+  sys_obs = theory + np.where(q < 0.04, 3.0 * di, -3.0 * di)
+  sys_res = residual_diagnostics(q, sys_obs, theory, di)
+  assert sys_res["runs_z"] < -3.0
+  sys_diag = assess_fit(
+    {"reduced_chisq": 1.2, "converged": True, "parameters": {}},
+    sys_res,
+    has_uncertainties=True,
+  )
+  assert sys_diag["verdict"] == "acceptable"
+
+
+def test_ranking_rescaled_bic_and_parsing() -> None:
+  # When best reduced_chisq > 2, variance rescaling activates so extra params pay a real penalty
+  candidates = [
+    {
+      "model": "complex",
+      "chisq": 495.0,
+      "reduced_chisq": 5.1,
+      "n_free": 7,
+      "n_points": 100,
+      "bic": 527.2,
+    },
+    {
+      "model": "simple",
+      "chisq": 500.0,
+      "reduced_chisq": 5.0,
+      "n_free": 3,
+      "n_points": 100,
+      "bic": 513.8,
+    },
+  ]
+  rescaled = rank_candidates(candidates, calibrated=True)
+  assert rescaled is True
+  assert candidates[0]["model"] == "simple"
+  assert "rescaled_bic" in candidates[0]
+
+  assert parse_fixed_parameters("sld=0.4, sld_solvent=6.36") == {
+    "sld": 0.4,
+    "sld_solvent": 6.36,
+  }
+  with pytest.raises(AssessmentError):
+    parse_fixed_parameters("not_a_pair")
+
+  assert scale_limit("sphere") == 1.0
+  assert split_models("sphere, cylinder@hardsphere") == [
+    ("sphere", None),
+    ("cylinder", "hardsphere"),
+  ]
+
+
+def test_plotting_fast_png_svg_and_plotly() -> None:
+  data = _synthetic_sphere_data()
+  theory = np.asarray(data.y, dtype=float)
+
+  png = render_fit_bytes(data, theory, model="sphere", fmt="png")
+  assert png[:8] == b"\x89PNG\r\n\x1a\n"
+  assert len(png) < 150_000  # lightweight offline image
+
+  img_html = fit_figure_html(
+    data, theory, model="sphere", first=True, mode="image", cached_png=png
+  )
+  assert "data:image/png;base64," in img_html
+  assert "plotly" not in img_html.lower()
+
+  svg_html = fit_figure_html(data, theory, model="sphere", first=True, mode="svg")
+  assert "data:image/svg+xml;base64," in svg_html
+
+  cand_png = render_candidates_bytes(
+    data, [("sphere", theory, True), ("cylinder", theory * 1.1, False)], fmt="png"
+  )
+  assert cand_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+  cdn_html = fit_figure_html(
+    data, theory, model="sphere", first=True, mode="plotly-cdn"
+  )
+  assert "plotly" in cdn_html.lower()
+  assert html_figures_mode("png") == "image"
+  assert html_figures_mode("interactive") == "plotly"
