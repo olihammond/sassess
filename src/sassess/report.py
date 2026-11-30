@@ -296,18 +296,6 @@ def _render_single_html(
     "</div>"
   )
 
-  # LLM interpretation
-  if refinement and refinement.interpretation:
-    sections.append("<h2>Interpretation</h2>")
-    sections.append(f"<div class=box>{_prose_to_html(refinement.interpretation)}</div>")
-    if refinement.number_warnings:
-      items = "".join(f"<li>{_esc(w)}</li>" for w in refinement.number_warnings)
-      sections.append(
-        f"<div class=warn-box><strong>Number check:</strong> The prose may disagree with the fitted table:<ul>{items}</ul></div>"
-      )
-  if refinement and refinement.note:
-    sections.append(f"<div class=warn-box>{_esc(refinement.note)}</div>")
-
   # Primary fit figure
   if fit_fig_html:
     sections.append("<h2>Fit &amp; Residuals</h2>")
@@ -348,6 +336,18 @@ def _render_single_html(
   if issues:
     items = "".join(f"<li>{_esc(i)}</li>" for i in issues)
     sections.append(f"<h2>Diagnostics &amp; Caveats</h2><ul>{items}</ul>")
+
+  # LLM interpretation (right before Models Compared)
+  if refinement and refinement.interpretation:
+    sections.append("<h2>Interpretation</h2>")
+    sections.append(f"<div class=box>{_prose_to_html(refinement.interpretation)}</div>")
+    if refinement.number_warnings:
+      items = "".join(f"<li>{_esc(w)}</li>" for w in refinement.number_warnings)
+      sections.append(
+        f"<div class=warn-box><strong>Number check:</strong> The prose may disagree with the fitted table:<ul>{items}</ul></div>"
+      )
+  if refinement and refinement.note:
+    sections.append(f"<div class=warn-box>{_esc(refinement.note)}</div>")
 
   # Candidate comparison table + figure
   if state.candidates:
@@ -418,14 +418,6 @@ def _render_single_markdown(
     lines.append(f"- **Sample context:** {sample.strip()}")
   lines.append("")
 
-  if refinement and refinement.interpretation:
-    lines.extend(["## Interpretation", "", refinement.interpretation.strip(), ""])
-    if refinement.number_warnings:
-      lines.append(
-        "> **Number check warning:** " + "; ".join(refinement.number_warnings)
-      )
-      lines.append("")
-
   fitted = fit.get("fitted") or {}
   if fitted:
     lines.extend(
@@ -448,6 +440,14 @@ def _render_single_markdown(
     for issue in diag["issues"]:
       lines.append(f"- {issue}")
     lines.append("")
+
+  if refinement and refinement.interpretation:
+    lines.extend(["## Interpretation", "", refinement.interpretation.strip(), ""])
+    if refinement.number_warnings:
+      lines.append(
+        "> **Number check warning:** " + "; ".join(refinement.number_warnings)
+      )
+      lines.append("")
 
   if state.candidates:
     lines.extend(
@@ -524,10 +524,6 @@ def write_series_report(
     "</div>"
   )
 
-  if refinement and refinement.interpretation:
-    sections.append("<h2>Interpretation</h2>")
-    sections.append(f"<div class=box>{_prose_to_html(refinement.interpretation)}</div>")
-
   if fig_html:
     sections.append("<h2>Simultaneous Fit</h2>")
     sections.append(fig_html)
@@ -556,6 +552,10 @@ def write_series_report(
       "<table><thead><tr><th>Curve</th><th>Points</th><th>χ²/dof</th><th>Scale</th><th>Background</th></tr></thead>"
       f"<tbody>{''.join(rows)}</tbody></table>"
     )
+
+  if refinement and refinement.interpretation:
+    sections.append("<h2>Interpretation</h2>")
+    sections.append(f"<div class=box>{_prose_to_html(refinement.interpretation)}</div>")
 
   cand_rows = []
   for cand in series.candidates:

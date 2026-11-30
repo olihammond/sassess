@@ -7,6 +7,7 @@ build/
 .pytest_cache/
 .ruff_cache/
 .DS_Store
+out/
 sassess-out/
 *_analysis/
 *_series_analysis/

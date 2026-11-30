@@ -89,7 +89,7 @@ def test_llm_parsing_and_number_check() -> None:
 
 
 def test_direct_in_process_llm_refinement_and_circuit_breaker(
-  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
   monkeypatch.setenv("SASSESS_GUESS", "off")
   state = AnalysisState.from_example("sphere")
@@ -125,6 +125,24 @@ def test_direct_in_process_llm_refinement_and_circuit_breaker(
   assert outcome.interpretation is not None
   assert "Sphere model fits well" in outcome.interpretation
   assert "<think>" not in outcome.interpretation
+
+  from sassess.report import write_single_report
+
+  files = write_single_report(
+    state, tmp_path / "rpt", refinement=outcome, llm_model="mock-llm"
+  )
+  html_text = files["report_html"].read_text(encoding="utf-8")
+  assert (
+    html_text.index("<h2>Fitted Parameters</h2>")
+    < html_text.index("<h2>Interpretation</h2>")
+    < html_text.index("<h2>Models Compared</h2>")
+  )
+  md_text = files["report_md"].read_text(encoding="utf-8")
+  assert (
+    md_text.index("## Fitted Parameters")
+    < md_text.index("## Interpretation")
+    < md_text.index("## Models Compared")
+  )
 
   # 2. Circuit breaker stops after 3 repeated identical calls
   def loop_handler(request: httpx.Request) -> httpx.Response:
