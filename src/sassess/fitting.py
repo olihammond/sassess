@@ -1,4 +1,4 @@
-"""Single-curve automated SANS fitting engine with parallel candidate search.
+"""Single-curve automated SAS fitting engine with parallel candidate search.
 
 Everything lives in memory on :class:`AnalysisState`: no on-disk session scratch
 directories, no per-call subprocesses. Candidate models run in parallel via
@@ -57,7 +57,10 @@ from sassess.ranking import (
   expression_of,
   fit_contrast_instead_of_scale,
   hard_limits,
+  merge_fixed_parameters,
   parse_fixed_parameters,
+  parse_init_parameters,
+  parse_parameter_bounds,
   particle_slds,
   rank_candidates,
   ranking_note,
@@ -66,6 +69,7 @@ from sassess.ranking import (
   solve_scale_background,
   split_models,
   validate_model_names,
+  validate_parameter_constraints,
 )
 
 MAX_CANDIDATES = 6
@@ -391,10 +395,12 @@ def configure_candidate(
   start: dict[str, Any] | None,
   fixed: dict[str, float] | None = None,
   *,
+  init: dict[str, float] | None = None,
+  bounds: dict[str, tuple[float, float]] | None = None,
   fit_contrast: bool = True,
   rg_hint: float | None = None,
 ) -> list[str]:
-  """Apply starting values, fixed parameters, and bounded free parameters."""
+  """Apply starting values, fixed parameters, initial guesses, and bounded free parameters."""
   notes: list[str] = []
   values = dict((start or {}).get("parameters") or {})
   ordered = sorted(values, key=lambda name: not name.startswith("n_"))
@@ -438,16 +444,45 @@ def configure_candidate(
       max=max(float(high), value) if high is not None else None,
       vary=False,
     )
+
+  user_init = {
+    name: value
+    for name, value in (init or {}).items()
+    if name in fitter.params and name not in known
+  }
+  for name, value in user_init.items():
+    current = fitter.params[name]
+    low, high = current.get("min"), current.get("max")
+    try:
+      fitter.set_param(
+        name,
+        value=float(value),
+        min=min(float(low), float(value)) if low is not None else None,
+        max=max(float(high), float(value)) if high is not None else None,
+      )
+    except Exception as exc:
+      notes.append(f"Initial value for {name} was not applied: {exc}")
+
+  user_bounds = {
+    name: pair
+    for name, pair in (bounds or {}).items()
+    if name in fitter.params and name not in known
+  }
+
   if not values:
-    _seed_from_guinier(fitter, expression, rg_hint, known)
-  if not values or known:
+    _seed_from_guinier(fitter, expression, rg_hint, {**known, **user_init})
+  if not values or known or user_init:
     solve_scale_background(fitter)
 
   limits = hard_limits(expression)
   spread = 4.0 if start is not None else 10.0
   arrays = active_arrays(fitter.data)
   typical = float(np.median(np.abs(arrays["i"]))) if arrays["i"].size else 1.0
-  for name in default_free_parameters(fitter, expression):
+  free_names = list(default_free_parameters(fitter, expression))
+  for name in user_init:
+    if name not in free_names:
+      free_names.append(name)
+  for name in free_names:
     if name in known:
       continue
     value = float(fitter.params[name]["value"])
@@ -461,6 +496,9 @@ def configure_candidate(
       low, high = value / 10.0, value * 10.0
     elif value > 0:
       low, high = value / spread, value * spread
+    elif name in user_init:
+      span = max(abs(value), 1.0)
+      low, high = value - span, value + span
     else:
       continue
     low, high = max(low, hard_low), min(high, hard_high)
@@ -477,8 +515,26 @@ def configure_candidate(
     if not low < value < high:
       continue
     fitter.set_param(name, min=low, max=high, vary=True)
+
   apply_scale_cap(fitter, expression)
-  if fit_contrast:
+
+  for name, (req_low, req_high) in user_bounds.items():
+    hard_low, hard_high = limits.get(name, (-math.inf, math.inf))
+    low = max(req_low, hard_low)
+    high = min(req_high, hard_high)
+    if not low < high:
+      notes.append(
+        f"Bounds for {name} ({req_low:g}:{req_high:g}) fall outside model limits."
+      )
+      continue
+    val = float(fitter.params[name]["value"])
+    if name in user_init:
+      val = min(max(user_init[name], low), high)
+    elif not (low <= val <= high):
+      val = math.sqrt(low * high) if low > 0 else 0.5 * (low + high)
+    fitter.set_param(name, value=val, min=low, max=high, vary=True)
+
+  if fit_contrast and "scale" not in user_bounds and "scale" not in user_init:
     fit_contrast_instead_of_scale(fitter, expression, known)
   return notes
 
@@ -687,6 +743,8 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
   library_chisq_n = payload.get("library_chisq_n")
   origin = str(payload["origin"])
   fixed = payload.get("fixed") or {}
+  init = payload.get("init") or {}
+  bounds = payload.get("bounds") or {}
   q_range = payload.get("q_range") or {}
   start_note = payload.get("start_note")
   rg_hint = payload.get("rg_hint")
@@ -703,7 +761,9 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
   try:
     with quiet_science(warnings_out):
       fitter = _build_fitter(data, model, structure_factor, q_range)
-      notes = configure_candidate(fitter, expression, start, fixed, rg_hint=rg_hint)
+      notes = configure_candidate(
+        fitter, expression, start, fixed, init=init, bounds=bounds, rg_hint=rg_hint
+      )
       initial = {
         str(name): float(row["value"])
         for name, row in fitter.params.items()
@@ -744,7 +804,15 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
           restarts += 1
           try:
             other = _build_fitter(data, model, structure_factor, q_range)
-            configure_candidate(other, expression, plain, fixed, rg_hint=rg_hint)
+            configure_candidate(
+              other,
+              expression,
+              plain,
+              fixed,
+              init=init,
+              bounds=bounds,
+              rg_hint=rg_hint,
+            )
             for name, value in trial.items():
               other.set_param(name, value=value)
             rescale_contrast(other)
@@ -864,7 +932,7 @@ def _single_shell_start(
 
 @dataclass
 class AnalysisState:
-  """Complete in-memory state for a single 1D SANS dataset assessment."""
+  """Complete in-memory state for a single 1D SAS dataset assessment."""
 
   data: Any
   source: dict[str, Any]
@@ -874,6 +942,8 @@ class AnalysisState:
     default_factory=lambda: {"q_min": None, "q_max": None}
   )
   fixed_parameters: dict[str, float] = field(default_factory=dict)
+  init_parameters: dict[str, float] = field(default_factory=dict)
+  parameter_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
   suggestions: list[dict[str, Any]] = field(default_factory=list)
   guess_meta: dict[str, Any] = field(default_factory=dict)
   candidates: list[dict[str, Any]] = field(default_factory=list)
@@ -961,8 +1031,13 @@ class AnalysisState:
     self,
     *,
     max_candidates: int = 4,
+    models: str | None = None,
     extra_models: str | None = None,
     fixed_parameters: str | None = None,
+    sld: float | None = None,
+    sld_solvent: float | None = None,
+    init_parameters: str | None = None,
+    parameter_bounds: str | None = None,
     q_min: float | None = None,
     q_max: float | None = None,
     workers: int | None = None,
@@ -973,35 +1048,21 @@ class AnalysisState:
     if q_min is not None or q_max is not None:
       self.set_q_range(q_min=q_min, q_max=q_max)
       self.unfitted_changes.clear()
-    fixed = parse_fixed_parameters(fixed_parameters)
+    fixed = merge_fixed_parameters(fixed_parameters, sld=sld, sld_solvent=sld_solvent)
+    init = parse_init_parameters(init_parameters)
+    bounds = parse_parameter_bounds(parameter_bounds)
+    validate_parameter_constraints(fixed, init, bounds)
     self.fixed_parameters = dict(fixed)
-    count = max(1, min(int(max_candidates), MAX_CANDIDATES))
-    extras = split_models(extra_models)
+    self.init_parameters = dict(init)
+    self.parameter_bounds = dict(bounds)
 
-    guess_note: str | None = None
-    if on_progress:
-      on_progress("Searching curve library for candidate models…")
-    try:
-      with quiet_science():
-        guess = suggest_models(
-          self._probe_data(),
-          top=max(count, 5),
-          starting_values=count,
-        )
-      self.suggestions = list(guess["suggestions"])
-      self.guess_meta = {
-        "available": True,
-        "library": guess["library"],
-        "caution": CAUTION,
-      }
-    except GuessUnavailable as exc:
-      self.suggestions = []
-      guess_note = str(exc)
-      self.guess_meta = {
-        "available": False,
-        "reason": guess_note,
-        **guess_status(),
-      }
+    only_models = split_models(models)
+    extras = split_models(extra_models)
+    if only_models and extras:
+      raise AssessmentError(
+        "Use either --models (fit only those models) or --extra-models (add to curve-library screening), not both."
+      )
+    count = max(1, min(int(max_candidates), MAX_CANDIDATES))
 
     plan: list[
       tuple[str, str | None, dict[str, Any] | None, float | None, str, str | None]
@@ -1022,41 +1083,75 @@ class AnalysisState:
       seen.add(pair)
       plan.append((model, sf, start, lib_chisq, origin, note))
 
-    for item in self.suggestions[:count]:
-      add(
-        item["model"],
-        item.get("structure_factor"),
-        item.get("start"),
-        item.get("library_chisq_n"),
-        "curve library",
-        item.get("note"),
-      )
-      counterpart = _single_shell_start(item["model"], item.get("start"))
-      if counterpart is not None:
-        simpler, simpler_start = counterpart
-        add(
-          simpler,
-          item.get("structure_factor"),
-          simpler_start,
-          None,
-          "single-shell counterpart",
-          f"Single-shell counterpart to {item['expression']}.",
-        )
-
-    for model, sf in extras:
-      add(model, sf, None, None, "user specified")
-
-    if not plan:
-      for name in baseline_models(self.features):
-        add(name, None, None, None, "shape fallback")
+    guess_note: str | None = None
+    if only_models:
+      self.suggestions = []
+      self.guess_meta = {
+        "available": False,
+        "reason": "Skipped curve-library screening because --models was specified.",
+      }
+      for model, sf in only_models:
+        add(model, sf, None, None, "user specified")
     else:
-      baselines_added = 0
-      for name in baseline_models(self.features):
-        if baselines_added >= MAX_BASELINES:
-          break
-        if (name, None) not in seen:
-          add(name, None, None, None, "baseline")
-          baselines_added += 1
+      if on_progress:
+        on_progress("Searching curve library for candidate models…")
+      try:
+        with quiet_science():
+          guess = suggest_models(
+            self._probe_data(),
+            top=max(count, 5),
+            starting_values=count,
+          )
+        self.suggestions = list(guess["suggestions"])
+        self.guess_meta = {
+          "available": True,
+          "library": guess["library"],
+          "caution": CAUTION,
+        }
+      except GuessUnavailable as exc:
+        self.suggestions = []
+        guess_note = str(exc)
+        self.guess_meta = {
+          "available": False,
+          "reason": guess_note,
+          **guess_status(),
+        }
+
+      for item in self.suggestions[:count]:
+        add(
+          item["model"],
+          item.get("structure_factor"),
+          item.get("start"),
+          item.get("library_chisq_n"),
+          "curve library",
+          item.get("note"),
+        )
+        counterpart = _single_shell_start(item["model"], item.get("start"))
+        if counterpart is not None:
+          simpler, simpler_start = counterpart
+          add(
+            simpler,
+            item.get("structure_factor"),
+            simpler_start,
+            None,
+            "single-shell counterpart",
+            f"Single-shell counterpart to {item['expression']}.",
+          )
+
+      for model, sf in extras:
+        add(model, sf, None, None, "user specified")
+
+      if not plan:
+        for name in baseline_models(self.features):
+          add(name, None, None, None, "shape fallback")
+      else:
+        baselines_added = 0
+        for name in baseline_models(self.features):
+          if baselines_added >= MAX_BASELINES:
+            break
+          if (name, None) not in seen:
+            add(name, None, None, None, "baseline")
+            baselines_added += 1
 
     guinier = self.features.get("guinier") or {}
     rg_hint = guinier.get("rg_angstrom")
@@ -1070,6 +1165,8 @@ class AnalysisState:
         "library_chisq_n": lib_chisq,
         "origin": origin,
         "fixed": fixed,
+        "init": init,
+        "bounds": bounds,
         "q_range": dict(self.q_range),
         "start_note": start_note,
         "rg_hint": rg_hint,
@@ -1155,6 +1252,12 @@ class AnalysisState:
       "fit": self.last_fit,
       "fixed_parameters": dict(self.fixed_parameters),
     }
+    if self.init_parameters:
+      out["init_parameters"] = dict(self.init_parameters)
+    if self.parameter_bounds:
+      out["parameter_bounds"] = {
+        k: [low, high] for k, (low, high) in self.parameter_bounds.items()
+      }
     if guess_note:
       out["guess_note"] = guess_note
     if self.notes:
@@ -1199,9 +1302,24 @@ class AnalysisState:
     merged_fixed = {**self.fixed_parameters, **extra_fixed}
     if extra_fixed:
       self.fixed_parameters = merged_fixed
+    active_init = {
+      k: v for k, v in self.init_parameters.items() if k not in merged_fixed
+    }
+    active_bounds = {
+      k: v for k, v in self.parameter_bounds.items() if k not in merged_fixed
+    }
+    rg_hint = (self.features.get("guinier") or {}).get("rg_angstrom")
     with quiet_science():
       fitter = _build_fitter(self.data, model, structure_factor, self.q_range)
-      configure_candidate(fitter, expression, None, merged_fixed)
+      configure_candidate(
+        fitter,
+        expression,
+        None,
+        merged_fixed,
+        init=active_init,
+        bounds=active_bounds,
+        rg_hint=rg_hint,
+      )
     self.current_fitter = fitter
     self.current_expression = expression
     self.conditional_on = []

@@ -28,12 +28,7 @@ _PALETTE = [
 
 def html_figures_mode(override: str | None = None) -> str:
   """Return how figures are embedded in report.html."""
-  raw = (
-    override
-    or os.environ.get("SASSESS_HTML_FIGURES")
-    or os.environ.get("SANS_PILOT_HTML_FIGURES")
-    or "image"
-  )
+  raw = override or os.environ.get("SASSESS_HTML_FIGURES") or "image"
   aliases = {
     "image": "image",
     "png": "image",
@@ -450,7 +445,7 @@ def fit_figure_html(
     if (fmt == "png" and cached_png is not None)
     else render_fit_bytes(data, theory, model=model, fmt=fmt)
   )
-  return _img_tag(payload, fmt, f"SANS fit and residuals ({model})")
+  return _img_tag(payload, fmt, f"SAS fit and residuals ({model})")
 
 
 def candidates_figure_html(
@@ -494,4 +489,4 @@ def series_figure_html(
     if (fmt == "png" and cached_png is not None)
     else render_series_bytes(datasets, fmt=fmt)
   )
-  return _img_tag(payload, fmt, "Joint SANS series fit")
+  return _img_tag(payload, fmt, "Joint SAS series fit")

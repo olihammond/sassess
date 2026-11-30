@@ -36,10 +36,7 @@ class GuessUnavailable(RuntimeError):
 
 
 def _is_disabled() -> bool:
-  for var in ("SASSESS_GUESS", "SANS_PILOT_GUESS"):
-    if os.environ.get(var, "").strip().lower() in {"off", "0", "false"}:
-      return True
-  return False
+  return os.environ.get("SASSESS_GUESS", "").strip().lower() in {"off", "0", "false"}
 
 
 def guess_status() -> dict[str, Any]:

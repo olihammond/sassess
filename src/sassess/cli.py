@@ -1,4 +1,4 @@
-"""User-friendly CLI for automated 1D SANS assessment, batch runs, and joint series fits."""
+"""User-friendly CLI for automated 1D SAS assessment, batch runs, and joint series fits."""
 
 from __future__ import annotations
 
@@ -54,9 +54,15 @@ def _run_one(
   out_dir: Path,
   llm_config: LLMConfig,
   sample: str,
+  prompt: str,
   top: int,
+  models: str | None,
   extra_models: str | None,
   fixed_parameters: str | None,
+  sld: float | None,
+  sld_solvent: float | None,
+  init_parameters: str | None,
+  parameter_bounds: str | None,
   q_min: float | None,
   q_max: float | None,
   html_figures: str | None,
@@ -72,8 +78,13 @@ def _run_one(
   )
   state.run_guided(
     max_candidates=top,
+    models=models,
     extra_models=extra_models,
     fixed_parameters=fixed_parameters,
+    sld=sld,
+    sld_solvent=sld_solvent,
+    init_parameters=init_parameters,
+    parameter_bounds=parameter_bounds,
     q_min=q_min,
     q_max=q_max,
     workers=workers,
@@ -90,7 +101,9 @@ def _run_one(
   refinement = RefinementOutcome()
   if llm_config.model:
     emit(f"  Refining & interpreting with {llm_config.model}…")
-    refinement = refine_fit(state, llm_config, sample=sample, on_progress=emit)
+    refinement = refine_fit(
+      state, llm_config, sample=sample, prompt=prompt, on_progress=emit
+    )
 
   files = write_single_report(
     state,
@@ -143,19 +156,51 @@ def build_parser() -> argparse.ArgumentParser:
     help="Optional plain-language sample context for the LLM (omit for blind assessment).",
   )
   parser.add_argument(
+    "--prompt",
+    default="",
+    help="Extra instructions appended to the LLM refinement/interpretation prompt.",
+  )
+  parser.add_argument(
     "--top",
     type=int,
     default=4,
     help="Number of curve-library candidates to fit (default: 4, max: 6).",
   )
   parser.add_argument(
+    "--models",
+    help=(
+      "Comma-separated sasmodels to fit exclusively, skipping curve-library screening "
+      "(e.g. 'sphere,cylinder@hardsphere')."
+    ),
+  )
+  parser.add_argument(
     "--extra-models",
-    help="Comma-separated extra sasmodels to include (e.g. 'sphere,cylinder@hardsphere').",
+    help="Comma-separated extra sasmodels to add alongside curve-library candidates.",
+  )
+  parser.add_argument(
+    "--sld",
+    type=float,
+    help="Fixed particle scattering length density in 10⁻⁶ Å⁻² (shorthand for --fixed sld=...).",
+  )
+  parser.add_argument(
+    "--sld-solvent",
+    type=float,
+    help="Fixed solvent scattering length density in 10⁻⁶ Å⁻² (shorthand for --fixed sld_solvent=...).",
   )
   parser.add_argument(
     "--fixed",
     dest="fixed_parameters",
-    help="Known fixed parameters (e.g. 'sld=0.4,sld_solvent=6.36').",
+    help="Known fixed parameters (e.g. 'radius=50,sld_core=1.2,sld_shell=3.5,sld_solvent=6.36').",
+  )
+  parser.add_argument(
+    "--init",
+    dest="init_parameters",
+    help="Starting guesses for free parameters (e.g. 'radius=40,length=300').",
+  )
+  parser.add_argument(
+    "--bounds",
+    dest="parameter_bounds",
+    help="Search bounds for free parameters as name=min:max (e.g. 'radius=20:80,length=100:600').",
   )
   parser.add_argument(
     "--per-file",
@@ -233,6 +278,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.error("Use either data files or --example, not both.")
   if args.series and len(args.files) < 2:
     parser.error("--series requires at least two data files.")
+  if args.models and args.extra_models:
+    parser.error("Use either --models or --extra-models, not both.")
 
   workers = (
     max(1, int(args.workers))
@@ -274,7 +321,12 @@ def main(argv: Sequence[str] | None = None) -> int:
       emit(f"Running joint series analysis on {len(args.files)} files…")
       series = run_series_analysis(
         list(args.files),
+        models=args.models,
         fixed_parameters=args.fixed_parameters,
+        sld=args.sld,
+        sld_solvent=args.sld_solvent,
+        init_parameters=args.init_parameters,
+        parameter_bounds=args.parameter_bounds,
         per_file_parameters=args.per_file_parameters,
         extra_models=args.extra_models,
         max_candidates=args.top,
@@ -286,7 +338,9 @@ def main(argv: Sequence[str] | None = None) -> int:
       refinement = RefinementOutcome()
       if llm_config.model:
         emit(f"Interpreting joint series fit with {llm_config.model}…")
-        refinement = interpret_series(series.to_dict(), llm_config, sample=args.sample)
+        refinement = interpret_series(
+          series.to_dict(), llm_config, sample=args.sample, prompt=args.prompt
+        )
       files = write_series_report(
         series,
         out_dir,
@@ -312,9 +366,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_dir=out_dir,
         llm_config=llm_config,
         sample=args.sample,
+        prompt=args.prompt,
         top=args.top,
+        models=args.models,
         extra_models=args.extra_models,
         fixed_parameters=args.fixed_parameters,
+        sld=args.sld,
+        sld_solvent=args.sld_solvent,
+        init_parameters=args.init_parameters,
+        parameter_bounds=args.parameter_bounds,
         q_min=args.q_min,
         q_max=args.q_max,
         html_figures=html_figures,
@@ -347,9 +407,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=sub_dir,
             llm_config=llm_config,
             sample=args.sample,
+            prompt=args.prompt,
             top=args.top,
+            models=args.models,
             extra_models=args.extra_models,
             fixed_parameters=args.fixed_parameters,
+            sld=args.sld,
+            sld_solvent=args.sld_solvent,
+            init_parameters=args.init_parameters,
+            parameter_bounds=args.parameter_bounds,
             q_min=args.q_min,
             q_max=args.q_max,
             html_figures=html_figures,

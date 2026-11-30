@@ -53,7 +53,7 @@ CONTRAST_NOTE = (
 
 def scale_max() -> float:
   """Upper limit for ``scale`` where it represents a volume fraction."""
-  raw = os.environ.get("SASSESS_SCALE_MAX") or os.environ.get("SANS_PILOT_SCALE_MAX")
+  raw = os.environ.get("SASSESS_SCALE_MAX")
   if raw is None:
     return DEFAULT_SCALE_MAX
   try:
@@ -153,9 +153,10 @@ def default_free_parameters(fitter: IQuana, expression: str | None = None) -> li
   return free
 
 
-def parse_fixed_parameters(text: str | None) -> dict[str, float]:
-  """Parse 'sld=0.4, sld_solvent=6.36' into independently known values."""
-  fixed: dict[str, float] = {}
+def _parse_number_pairs(
+  text: str | None, *, flag_name: str, example: str
+) -> dict[str, float]:
+  result: dict[str, float] = {}
   for item in (text or "").replace(";", ",").split(","):
     if not item.strip():
       continue
@@ -163,13 +164,95 @@ def parse_fixed_parameters(text: str | None) -> dict[str, float]:
     try:
       if not separator or not name.strip():
         raise ValueError
-      fixed[name.strip()] = float(value)
+      parsed = float(value)
+      if not math.isfinite(parsed):
+        raise ValueError
+      result[name.strip()] = parsed
     except ValueError:
       raise AssessmentError(
-        f"fixed_parameters entry '{item.strip()}' must look like name=number, "
-        "for example 'sld=0.4,sld_solvent=6.36'."
+        f"{flag_name} entry '{item.strip()}' must look like name=number, "
+        f"for example '{example}'."
       ) from None
-  return fixed
+  return result
+
+
+def parse_fixed_parameters(text: str | None) -> dict[str, float]:
+  """Parse 'sld=0.4, sld_solvent=6.36' into independently known values."""
+  return _parse_number_pairs(
+    text, flag_name="fixed_parameters", example="sld=0.4,sld_solvent=6.36"
+  )
+
+
+def parse_init_parameters(text: str | None) -> dict[str, float]:
+  """Parse 'radius=50, length=500' into starting values for free parameters."""
+  return _parse_number_pairs(
+    text, flag_name="init_parameters", example="radius=50,length=500"
+  )
+
+
+def parse_parameter_bounds(text: str | None) -> dict[str, tuple[float, float]]:
+  """Parse 'radius=20:100, length=100:2000' into (min, max) bounds for free parameters."""
+  bounds: dict[str, tuple[float, float]] = {}
+  for item in (text or "").replace(";", ",").split(","):
+    if not item.strip():
+      continue
+    name, separator, span = item.partition("=")
+    low_str, colon, high_str = span.partition(":")
+    try:
+      if not separator or not colon or not name.strip():
+        raise ValueError
+      low, high = float(low_str), float(high_str)
+      if not (math.isfinite(low) and math.isfinite(high) and low < high):
+        raise ValueError
+    except ValueError:
+      raise AssessmentError(
+        f"parameter_bounds entry '{item.strip()}' must look like name=min:max "
+        "with min < max, for example 'radius=20:100,length=100:2000'."
+      ) from None
+    bounds[name.strip()] = (low, high)
+  return bounds
+
+
+def merge_fixed_parameters(
+  fixed_parameters: str | None,
+  *,
+  sld: float | None = None,
+  sld_solvent: float | None = None,
+) -> dict[str, float]:
+  """Combine --sld / --sld-solvent shortcuts with --fixed (explicit --fixed wins)."""
+  merged: dict[str, float] = {}
+  if sld is not None:
+    if not math.isfinite(sld):
+      raise AssessmentError("--sld must be a finite number.")
+    merged["sld"] = float(sld)
+  if sld_solvent is not None:
+    if not math.isfinite(sld_solvent):
+      raise AssessmentError("--sld-solvent must be a finite number.")
+    merged["sld_solvent"] = float(sld_solvent)
+  merged.update(parse_fixed_parameters(fixed_parameters))
+  return merged
+
+
+def validate_parameter_constraints(
+  fixed: dict[str, float],
+  init: dict[str, float],
+  bounds: dict[str, tuple[float, float]],
+) -> None:
+  """Fail early on conflicting --fixed / --init / --bounds specifications."""
+  for name in init:
+    if name in fixed:
+      raise AssessmentError(
+        f"Parameter '{name}' cannot be both fixed (--fixed/--sld) and initialized (--init)."
+      )
+  for name, (low, high) in bounds.items():
+    if name in fixed:
+      raise AssessmentError(
+        f"Parameter '{name}' cannot be both fixed (--fixed/--sld) and bounded (--bounds)."
+      )
+    if name in init and not (low <= init[name] <= high):
+      raise AssessmentError(
+        f"Initial value for '{name}' ({init[name]:g}) lies outside --bounds ({low:g}:{high:g})."
+      )
 
 
 def validate_model_names(model: str, structure_factor: str | None = None) -> None:

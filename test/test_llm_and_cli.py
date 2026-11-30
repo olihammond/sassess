@@ -113,15 +113,28 @@ def test_direct_in_process_llm_refinement_and_circuit_breaker(
     },
   ]
 
+  seen_user_prompts: list[str] = []
+
   def chat_handler(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    if not seen_user_prompts:
+      seen_user_prompts.append(body["messages"][1]["content"])
     return httpx.Response(200, json={"choices": [{"message": turns.pop(0)}]})
 
   outcome = refine_fit(
     state,
     LLMConfig(model="mock-llm", base_url="http://mock/v1"),
+    sample="Dilute silica nanoparticles in D2O",
+    prompt="Focus on whether radius polydispersity is physically reasonable.",
     transport=_mock_transport(chat_handler),
   )
   assert outcome.steps == 2
+  assert "Dilute silica nanoparticles in D2O" in seen_user_prompts[0]
+  assert "Additional user instructions:" in seen_user_prompts[0]
+  assert (
+    "Focus on whether radius polydispersity is physically reasonable."
+    in seen_user_prompts[0]
+  )
   assert outcome.interpretation is not None
   assert "Sphere model fits well" in outcome.interpretation
   assert "<think>" not in outcome.interpretation
@@ -200,15 +213,23 @@ def test_cli_single_and_batch_reports(
 ) -> None:
   monkeypatch.setenv("SASSESS_GUESS", "off")
 
-  # Single example run with compact offline PNG report
+  # Single example run with compact offline PNG report and explicit --models / SLD / init / bounds
   single_out = tmp_path / "single"
   rc = main(
     [
       "--example",
       "sphere",
       "--no-llm",
-      "--extra-models",
+      "--models",
       "sphere",
+      "--sld",
+      "1.0",
+      "--sld-solvent",
+      "6.36",
+      "--init",
+      "radius=480",
+      "--bounds",
+      "radius=200:800",
       "--workers",
       "1",
       "--quiet",
@@ -226,6 +247,20 @@ def test_cli_single_and_batch_reports(
   assert (single_out / "fit.png").is_file()
   assert (single_out / "analysis.json").is_file()
   assert not (single_out / "transcript.json").exists()
+
+  # Reject --models and --extra-models together
+  with pytest.raises(SystemExit):
+    main(
+      [
+        "--example",
+        "sphere",
+        "--no-llm",
+        "--models",
+        "sphere",
+        "--extra-models",
+        "cylinder",
+      ]
+    )
 
   # Native batch run on 2 files -> index.html + summary.csv
   f1 = _write_csv(tmp_path / "sample_A.csv", seed=1)

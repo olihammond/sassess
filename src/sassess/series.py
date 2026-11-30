@@ -53,12 +53,15 @@ from sassess.guess import GuessUnavailable, suggest_models
 from sassess.ranking import (
   alternative_starts,
   expression_of,
-  parse_fixed_parameters,
+  merge_fixed_parameters,
+  parse_init_parameters,
+  parse_parameter_bounds,
   rank_candidates,
   ranking_note,
   scale_limit,
   solve_scale_background,
   split_models,
+  validate_parameter_constraints,
 )
 
 MAX_SERIES_FILES = 12
@@ -148,11 +151,15 @@ def _build_joint(
   per_file: dict[str, list[float]],
   trial: dict[str, float],
   particle_sld: float | None,
+  init: dict[str, float] | None = None,
+  bounds: dict[str, tuple[float, float]] | None = None,
   q_min: float | None = None,
   q_max: float | None = None,
 ) -> tuple[MultiFitter, list[str], list[str]]:
   model, _, structure_factor = expression.partition("@")
   plain = {**start, "polydispersity": {}} if start is not None else None
+  init_map = init or {}
+  bounds_map = bounds or {}
   fitters: list[IQuana] = []
   free_slds: list[str] = []
   for index, data in enumerate(datasets):
@@ -164,10 +171,22 @@ def _build_joint(
     if "dq" not in active_arrays(fitter.data):
       fitter.set_resolution("none")
     known = {**fixed, **{name: values[index] for name, values in per_file.items()}}
-    configure_candidate(fitter, expression, plain, known, fit_contrast=False)
+    configure_candidate(
+      fitter,
+      expression,
+      plain,
+      known,
+      init=init_map,
+      bounds=bounds_map,
+      fit_contrast=False,
+    )
     for name, value in trial.items():
       if name in fitter.params:
-        fitter.set_param(name, value=value)
+        val = float(value)
+        if name in bounds_map:
+          lo, hi = bounds_map[name]
+          val = min(max(val, lo), hi)
+        fitter.set_param(name, value=val)
     if particle_sld is not None:
       free_slds = [
         name
@@ -177,25 +196,46 @@ def _build_joint(
       sld_low = min(-6.0, particle_sld - 5.0)
       sld_high = max(16.0, particle_sld + 5.0)
       for name in free_slds:
-        start_val = float(trial.get(name, particle_sld))
-        fitter.set_param(
-          name,
-          value=start_val,
-          min=min(sld_low, start_val),
-          max=max(sld_high, start_val),
-          vary=True,
-        )
+        start_val = float(trial.get(name, init_map.get(name, particle_sld)))
+        if name in bounds_map:
+          lo, hi = bounds_map[name]
+          start_val = min(max(start_val, lo), hi)
+          fitter.set_param(name, value=start_val, min=lo, max=hi, vary=True)
+        else:
+          fitter.set_param(
+            name,
+            value=start_val,
+            min=min(sld_low, start_val),
+            max=max(sld_high, start_val),
+            vary=True,
+          )
     solve_scale_background(fitter, keep_bounds=False)
     fitters.append(fitter)
 
   cap = scale_limit(expression)
   ceiling = math.inf if cap is None else cap
   share_scale = bool(per_file) and "scale" in fitters[0].params
-  if share_scale:
+  if "scale" in bounds_map:
+    lo, hi = bounds_map["scale"]
+    for fitter in fitters:
+      raw_scale = (
+        init_map["scale"]
+        if "scale" in init_map
+        else float(fitter.params["scale"]["value"])
+      )
+      val = min(max(raw_scale, lo), hi)
+      fitter.set_param("scale", value=val, min=lo, max=hi, vary=True)
+      if share_scale:
+        _resolve_background(fitter)
+  elif share_scale:
     scales = [float(f.params["scale"]["value"]) for f in fitters]
-    scale = min(
-      float(np.median([v for v in scales if v > 0] or [1.0])),
-      ceiling,
+    scale = (
+      min(init_map["scale"], ceiling)
+      if "scale" in init_map
+      else min(
+        float(np.median([v for v in scales if v > 0] or [1.0])),
+        ceiling,
+      )
     )
     for fitter in fitters:
       fitter.set_param(
@@ -208,7 +248,11 @@ def _build_joint(
       _resolve_background(fitter)
   else:
     for fitter in fitters:
-      value = float(fitter.params["scale"]["value"])
+      value = (
+        float(init_map["scale"])
+        if "scale" in init_map
+        else float(fitter.params["scale"]["value"])
+      )
       if value > 0:
         value = min(value, ceiling)
         fitter.set_param(
@@ -219,12 +263,22 @@ def _build_joint(
           vary=True,
         )
   for fitter in fitters:
-    value = float(fitter.params["background"]["value"])
-    arrays = active_arrays(fitter.data)
-    span = max(abs(value), float(np.median(np.abs(arrays["i"]))) * 1e-2, 1e-6)
-    fitter.set_param(
-      "background", value=value, min=value - 5 * span, max=value + 5 * span, vary=True
+    value = (
+      float(init_map["background"])
+      if "background" in init_map
+      else float(fitter.params["background"]["value"])
     )
+    if "background" in bounds_map:
+      lo, hi = bounds_map["background"]
+      fitter.set_param(
+        "background", value=min(max(value, lo), hi), min=lo, max=hi, vary=True
+      )
+    else:
+      arrays = active_arrays(fitter.data)
+      span = max(abs(value), float(np.median(np.abs(arrays["i"]))) * 1e-2, 1e-6)
+      fitter.set_param(
+        "background", value=value, min=value - 5 * span, max=value + 5 * span, vary=True
+      )
 
   joint = MultiFitter()
   for index, fitter in enumerate(fitters):
@@ -307,6 +361,8 @@ def _fit_series_worker(payload: dict[str, Any]) -> dict[str, Any]:
   start = payload.get("start")
   origin = str(payload["origin"])
   fixed = payload.get("fixed") or {}
+  init = payload.get("init") or {}
+  bounds = payload.get("bounds") or {}
   per_file = payload.get("per_file") or {}
   particle_sld = payload.get("particle_sld")
   q_min = payload.get("q_min")
@@ -319,7 +375,17 @@ def _fit_series_worker(payload: dict[str, Any]) -> dict[str, Any]:
   try:
     with quiet_science(warnings_out):
       joint, shared, free_slds = _build_joint(
-        datasets, expression, start, fixed, per_file, {}, particle_sld, q_min, q_max
+        datasets,
+        expression,
+        start,
+        fixed,
+        per_file,
+        {},
+        particle_sld,
+        init=init,
+        bounds=bounds,
+        q_min=q_min,
+        q_max=q_max,
       )
       options, per_eval = _joint_budget(joint, len(datasets), len(shared))
       with time_limit(CANDIDATE_METHOD_SECONDS * 2):
@@ -344,8 +410,10 @@ def _fit_series_worker(payload: dict[str, Any]) -> dict[str, Any]:
               per_file,
               trial,
               particle_sld,
-              q_min,
-              q_max,
+              init=init,
+              bounds=bounds,
+              q_min=q_min,
+              q_max=q_max,
             )
             with time_limit(CANDIDATE_METHOD_SECONDS * 2):
               res: dict[str, Any] = other.fit(method="lm", **options).to_dict()
@@ -468,7 +536,12 @@ class SeriesAnalysis:
 def run_series_analysis(
   files: Sequence[str | Path],
   *,
+  models: str | None = None,
   fixed_parameters: str | None = None,
+  sld: float | None = None,
+  sld_solvent: float | None = None,
+  init_parameters: str | None = None,
+  parameter_bounds: str | None = None,
   per_file_parameters: str | None = None,
   extra_models: str | None = None,
   max_candidates: int = 4,
@@ -483,9 +556,19 @@ def run_series_analysis(
   if len(files) > MAX_SERIES_FILES:
     raise AssessmentError(f"Series analysis supports at most {MAX_SERIES_FILES} files.")
 
-  fixed = parse_fixed_parameters(fixed_parameters)
+  fixed = merge_fixed_parameters(fixed_parameters, sld=sld, sld_solvent=sld_solvent)
+  init = parse_init_parameters(init_parameters)
+  bounds = parse_parameter_bounds(parameter_bounds)
   per_file = parse_per_file(per_file_parameters, len(files))
+  validate_parameter_constraints(
+    {**fixed, **{k: v[0] for k, v in per_file.items()}}, init, bounds
+  )
+  only_models = split_models(models)
   extras = split_models(extra_models)
+  if only_models and extras:
+    raise AssessmentError(
+      "Use either --models (fit only those models) or --extra-models (add to curve-library screening), not both."
+    )
   notes: list[str] = []
   datasets: list[Any] = []
   labels: list[str] = []
@@ -508,16 +591,6 @@ def run_series_analysis(
   particle_sld = _match_point(per_file, datasets)
 
   count = max(1, min(int(max_candidates), MAX_CANDIDATES))
-  suggestions: list[dict[str, Any]] = []
-  if on_progress:
-    on_progress(f"Searching curve library on reference curve ({labels[ref_idx]})…")
-  try:
-    with quiet_science():
-      guess = suggest_models(ref_probe.data, top=max(count, 5), starting_values=count)
-    suggestions = list(guess["suggestions"])
-  except GuessUnavailable as exc:
-    notes.append(str(exc))
-
   plan: list[tuple[str, dict[str, Any] | None, str]] = []
   seen: set[str] = set()
 
@@ -526,21 +599,35 @@ def run_series_analysis(
       seen.add(expr)
       plan.append((expr, start, origin))
 
-  for item in suggestions[:count]:
-    add(item["expression"], item.get("start"), "curve library")
-  for model, sf in extras:
-    add(expression_of(model, sf), None, "user specified")
-  if not plan:
-    for name in baseline_models(features):
-      add(name, None, "shape fallback")
+  if only_models:
+    for model, sf in only_models:
+      add(expression_of(model, sf), None, "user specified")
   else:
-    added = 0
-    for name in baseline_models(features):
-      if added >= MAX_BASELINES:
-        break
-      if name not in seen:
-        add(name, None, "baseline")
-        added += 1
+    suggestions: list[dict[str, Any]] = []
+    if on_progress:
+      on_progress(f"Searching curve library on reference curve ({labels[ref_idx]})…")
+    try:
+      with quiet_science():
+        guess = suggest_models(ref_probe.data, top=max(count, 5), starting_values=count)
+      suggestions = list(guess["suggestions"])
+    except GuessUnavailable as exc:
+      notes.append(str(exc))
+
+    for item in suggestions[:count]:
+      add(item["expression"], item.get("start"), "curve library")
+    for model, sf in extras:
+      add(expression_of(model, sf), None, "user specified")
+    if not plan:
+      for name in baseline_models(features):
+        add(name, None, "shape fallback")
+    else:
+      added = 0
+      for name in baseline_models(features):
+        if added >= MAX_BASELINES:
+          break
+        if name not in seen:
+          add(name, None, "baseline")
+          added += 1
 
   serialized_list = [serialize_data(d) for d in datasets]
   payloads = [
@@ -551,6 +638,8 @@ def run_series_analysis(
       "start": start,
       "origin": origin,
       "fixed": fixed,
+      "init": init,
+      "bounds": bounds,
       "per_file": per_file,
       "particle_sld": particle_sld,
       "q_min": q_min,

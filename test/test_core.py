@@ -22,10 +22,14 @@ from sassess.plotting import (
   render_fit_bytes,
 )
 from sassess.ranking import (
+  merge_fixed_parameters,
   parse_fixed_parameters,
+  parse_init_parameters,
+  parse_parameter_bounds,
   rank_candidates,
   scale_limit,
   split_models,
+  validate_parameter_constraints,
 )
 
 
@@ -124,6 +128,35 @@ def test_ranking_rescaled_bic_and_parsing() -> None:
   }
   with pytest.raises(AssessmentError):
     parse_fixed_parameters("not_a_pair")
+
+  assert merge_fixed_parameters("radius=50, sld=0.8", sld=0.4, sld_solvent=6.36) == {
+    "sld": 0.8,
+    "sld_solvent": 6.36,
+    "radius": 50.0,
+  }
+
+  assert parse_init_parameters("radius=40, length=250") == {
+    "radius": 40.0,
+    "length": 250.0,
+  }
+  assert parse_parameter_bounds("radius=20:80, sld=-1.0:6.5") == {
+    "radius": (20.0, 80.0),
+    "sld": (-1.0, 6.5),
+  }
+  with pytest.raises(AssessmentError):
+    parse_parameter_bounds("radius=80:20")
+  with pytest.raises(AssessmentError):
+    parse_parameter_bounds("radius=50")
+
+  validate_parameter_constraints(
+    {"sld": 0.4}, {"radius": 40.0}, {"radius": (20.0, 80.0)}
+  )
+  with pytest.raises(AssessmentError):
+    validate_parameter_constraints({"radius": 50.0}, {"radius": 40.0}, {})
+  with pytest.raises(AssessmentError):
+    validate_parameter_constraints({"radius": 50.0}, {}, {"radius": (20.0, 80.0)})
+  with pytest.raises(AssessmentError):
+    validate_parameter_constraints({}, {"radius": 100.0}, {"radius": (20.0, 80.0)})
 
   assert scale_limit("sphere") == 1.0
   assert split_models("sphere, cylinder@hardsphere") == [

@@ -96,6 +96,42 @@ def _write_contrast_sphere_csv(
   return path
 
 
+def test_user_models_sld_init_and_bounds(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  csv_path = _write_contrast_sphere_csv(
+    tmp_path / "sphere50.csv",
+    radius=50.0,
+    sld_particle=1.0,
+    sld_solvent=6.0,
+    seed=11,
+  )
+  state = AnalysisState.from_file(csv_path)
+  res = state.run_guided(
+    models="sphere,cylinder",
+    sld=1.0,
+    sld_solvent=6.0,
+    init_parameters="radius=45",
+    parameter_bounds="radius=35:65",
+    workers=1,
+  )
+  # Only the requested models are fitted (no baseline additions)
+  assert [c["model"] for c in res["candidates"]] == ["sphere", "cylinder"] or set(
+    c["model"] for c in res["candidates"]
+  ) == {"sphere", "cylinder"}
+  assert res["best_model"] == "sphere"
+  assert res["fixed_parameters"]["sld"] == 1.0
+  assert res["fixed_parameters"]["sld_solvent"] == 6.0
+  assert res["init_parameters"] == {"radius": 45.0}
+  assert res["parameter_bounds"] == {"radius": [35.0, 65.0]}
+  fitted_r = res["fit"]["fitted"]["radius"]["value"]
+  assert 47.0 < fitted_r < 53.0
+  # Physical scale should be recovered close to true 0.02 when SLDs are known
+  fitted_scale = res["fit"]["fitted"]["scale"]["value"]
+  assert 0.015 < fitted_scale < 0.025
+
+
 def test_series_joint_contrast_variation(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -116,13 +152,16 @@ def test_series_joint_contrast_variation(
   }
   series = run_series_analysis(
     files,
+    models="sphere",
+    sld=1.2,
+    init_parameters="radius=40",
+    parameter_bounds="radius=30:60",
     per_file_parameters="sld_solvent=6.36/2.5/-0.56",
-    extra_models="sphere",
-    max_candidates=1,
     q_min=0.008,
     q_max=0.2,
     workers=1,
   )
+  assert [c["model"] for c in series.candidates] == ["sphere"]
   assert series.best_model == "sphere"
   winner = series.to_dict()["best_fit"]
   assert winner["verdict"] in ("good", "acceptable")

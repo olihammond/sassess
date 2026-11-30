@@ -365,6 +365,7 @@ def refine_fit(
   config: LLMConfig,
   *,
   sample: str = "",
+  prompt: str = "",
   transport: httpx.BaseTransport | None = None,
   on_progress: Callable[[str], None] | None = None,
 ) -> RefinementOutcome:
@@ -373,17 +374,17 @@ def refine_fit(
     return RefinementOutcome()
 
   guided = state.guided_result()
+  user_parts = [
+    "What is known about the sample: " + (sample.strip() or "nothing was provided."),
+  ]
+  if prompt.strip():
+    user_parts.append("Additional user instructions:\n" + prompt.strip())
+  user_parts.append(
+    "Guided analysis result:\n" + json.dumps(guided, ensure_ascii=False, default=str)
+  )
   messages: list[dict[str, Any]] = [
     {"role": "system", "content": SYSTEM_PROMPT},
-    {
-      "role": "user",
-      "content": (
-        "What is known about the sample: "
-        + (sample.strip() or "nothing was provided.")
-        + "\n\nGuided analysis result:\n"
-        + json.dumps(guided, ensure_ascii=False, default=str)
-      ),
-    },
+    {"role": "user", "content": "\n\n".join(user_parts)},
   ]
 
   note: str | None = None
@@ -520,22 +521,24 @@ def interpret_series(
   config: LLMConfig,
   *,
   sample: str = "",
+  prompt: str = "",
   transport: httpx.BaseTransport | None = None,
 ) -> RefinementOutcome:
   """Ask the local LLM to interpret a completed joint series fit (1 call)."""
   if not config.model:
     return RefinementOutcome()
+  user_parts = [
+    "What is known about the sample: " + (sample.strip() or "nothing was provided."),
+  ]
+  if prompt.strip():
+    user_parts.append("Additional user instructions:\n" + prompt.strip())
+  user_parts.append(
+    "Joint series fit result:\n"
+    + json.dumps(series_summary, ensure_ascii=False, default=str)
+  )
   messages = [
     {"role": "system", "content": SERIES_SYSTEM_PROMPT},
-    {
-      "role": "user",
-      "content": (
-        "What is known about the sample: "
-        + (sample.strip() or "nothing was provided.")
-        + "\n\nJoint series fit result:\n"
-        + json.dumps(series_summary, ensure_ascii=False, default=str)
-      ),
-    },
+    {"role": "user", "content": "\n\n".join(user_parts)},
   ]
   try:
     with httpx.Client(
