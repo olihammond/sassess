@@ -360,6 +360,138 @@ def test_direct_in_process_llm_refinement_and_circuit_breaker(
   )
 
 
+def test_llm_regression_guard_reverts_exploded_exploratory_fit(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  # Synthetic elongated cylinder curve where sphere fits terribly
+  q = np.geomspace(0.004, 0.4, 60)
+  from iquana import IQuana
+  from sasdata.dataloader.data_info import Data1D
+
+  f = IQuana()
+  f.set_data(Data1D(x=q, y=np.ones_like(q), dy=0.02 * np.ones_like(q)))
+  f.set_model("cylinder")
+  f.set_resolution("none")
+  f.set_param("scale", value=0.05)
+  f.set_param("background", value=0.05)
+  f.set_param("radius", value=12.0)
+  f.set_param("length", value=350.0)
+  f.set_param("sld", value=1.0)
+  f.set_param("sld_solvent", value=6.0)
+  theory = np.asarray(f.calculate(), dtype=float)
+  di = np.maximum(0.02 * theory, 1e-4)
+  csv_path = tmp_path / "rod.csv"
+  csv_path.write_text(
+    "\n".join(
+      ["Q,I,dI"]
+      + [
+        f"{qv:.6g},{iv:.6g},{dv:.6g}" for qv, iv, dv in zip(q, theory, di, strict=True)
+      ]
+    ),
+    encoding="utf-8",
+  )
+
+  # Case A: LLM explores sphere (terrible fit), forgets select_candidate, but prose names cylinder
+  state = AnalysisState.from_file(csv_path)
+  state.run_guided(models="cylinder", sld=1.0, sld_solvent=6.0, workers=1)
+  assert state.current_expression == "cylinder"
+
+  turns_a = [
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "e1",
+          "type": "function",
+          "function": {"name": "set_model", "arguments": '{"model":"sphere"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "e2",
+          "type": "function",
+          "function": {"name": "run_fit", "arguments": '{"method":"lm"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "content": "Sphere failed badly, so the best fit remains cylinder with radius ~ 12 Å.",
+    },
+  ]
+
+  out_a = refine_fit(
+    state,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1", max_steps=8),
+    transport=_mock_transport(
+      lambda req: httpx.Response(200, json={"choices": [{"message": turns_a.pop(0)}]})
+    ),
+  )
+  assert state.current_expression == "cylinder"
+  assert out_a.note is not None and "Reverted active model from sphere" in out_a.note
+  assert out_a.interpretation is not None and "cylinder" in out_a.interpretation
+  assert (
+    not turns_a
+  )  # no extra LLM rewrite turn needed because prose already named cylinder
+
+  # Case B: LLM explores sphere and only describes sphere -> guard reverts & requests one rewrite
+  state_b = AnalysisState.from_file(csv_path)
+  state_b.run_guided(models="cylinder", sld=1.0, sld_solvent=6.0, workers=1)
+  turns_b = [
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "b1",
+          "type": "function",
+          "function": {"name": "set_model", "arguments": '{"model":"sphere"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "b2",
+          "type": "function",
+          "function": {"name": "run_fit", "arguments": '{"method":"lm"}'},
+        }
+      ],
+    },
+    {
+      "role": "assistant",
+      "content": "Sphere gives a poor fit.",
+    },
+    {
+      "role": "assistant",
+      "content": "The restored cylinder fit gives radius 12 Å and length 350 Å.",
+    },
+  ]
+  out_b = refine_fit(
+    state_b,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1", max_steps=8),
+    transport=_mock_transport(
+      lambda req: httpx.Response(200, json={"choices": [{"message": turns_b.pop(0)}]})
+    ),
+  )
+  assert state_b.current_expression == "cylinder"
+  assert (
+    out_b.interpretation is not None and "restored cylinder" in out_b.interpretation
+  )
+  assert not turns_b
+
+  # Case C: an acceptable/good active fit is never overridden by the regression guard
+  assert state_b.last_fit is not None
+  state_b.current_expression = "ellipsoid"
+  state_b.last_fit["verdict"] = "acceptable"
+  state_b.last_fit["reduced_chisq"] = 4.0
+  assert state_b.restore_best_if_regressed() is None
+
+
 def _write_csv(path: Path, seed: int) -> Path:
   q = np.geomspace(0.005, 0.25, 45)
   r = 40.0 + seed * 5.0

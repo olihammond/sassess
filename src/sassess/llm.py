@@ -27,10 +27,12 @@ The deterministic guided analysis has ALREADY been run; its result is in the use
 Work only with the provided tools.
 
 Do this, in order:
-1. Compare the candidates with what is known about the sample. If a different
-   fitted candidate is physically more plausible, switch with select_candidate.
-   If the sample suggests a model that was not tried, try it with set_model
-   followed by run_fit.
+1. Compare the candidates with what is known about the sample and curve features
+   (including intermediate-Q decay slope). If a different fitted candidate is
+   physically more plausible — or a well-ranked candidate has
+   limited_iterations=true — switch to it with select_candidate and refine it.
+   If the sample or curve features suggest a shape that was not tried, try it
+   with set_model followed by run_fit.
 2. If the selected fit's diagnostics list actionable issues, act on ONE issue
    at a time with set_parameter or set_polydispersity, then call run_fit.
    Make at most three refinements. Stop early when the verdict is good or
@@ -45,6 +47,11 @@ Rules:
 - Quote numbers exactly as the tools return them. Never invent values.
 - A low chi-squared means a model CAN describe the data, not that it is unique.
 - Prefer the simpler model when candidates are marked close_to_best.
+- Do not re-fit a model that already failed badly in candidates unless you are
+  adding a structure factor or fixing a known physical parameter.
+- If an exploratory set_model fit turns out worse than an earlier candidate,
+  call select_candidate to switch back to the best model before finishing so
+  the report matches your interpretation.
 - Keep SLD parameters fixed unless the user gave their values.
 - Never fix a parameter at its own fitted value (vary=false without an
   independently known value): that leaves chi-squared unchanged while
@@ -379,6 +386,22 @@ def check_interpretation_numbers(
   return mismatches
 
 
+def _mentions_model(text: str, expression: str) -> bool:
+  """Return True if ``text`` references ``expression`` (tolerating _ / - / space)."""
+  if not text or not expression:
+    return False
+  norm_text = re.sub(r"[\s_\-\u2010-\u2015]+", " ", text.lower())
+  norm_expr = re.sub(r"[\s_\-@]+", " ", expression.lower()).strip()
+  if norm_expr in norm_text:
+    return True
+  form = re.sub(r"[\s_\-]+", " ", expression.partition("@")[0].lower()).strip()
+  return bool(form) and form in norm_text
+
+
+def _append_note(existing: str | None, addition: str) -> str:
+  return f"{existing} {addition}".strip() if existing else addition
+
+
 @dataclass
 class RefinementOutcome:
   """Result of the optional LLM refinement pass."""
@@ -420,6 +443,7 @@ def refine_fit(
   note: str | None = None
   steps = 0
   reminded_unfitted = False
+  reminded_regression = False
   seen_calls: dict[str, int] = {}
   mutation_revision = 0
   consecutive_errors = 0
@@ -489,6 +513,37 @@ def refine_fit(
         raw_content = message.get("content")
         text = strip_thinking(raw_content) if isinstance(raw_content, str) else ""
         messages.append(message)
+
+        reverted = state.restore_best_if_regressed()
+        if reverted is not None:
+          revert_note = (
+            f"Reverted active model from {reverted['reverted_from']} "
+            f"(χ²/dof={reverted['reverted_from_chisq']}) to best fitted candidate "
+            f"{reverted['restored_model']} (χ²/dof={reverted['restored_chisq']}) "
+            "because the exploratory fit was dramatically worse."
+          )
+          note = _append_note(note, revert_note)
+          if on_progress:
+            on_progress(revert_note)
+          if (
+            not reminded_regression
+            and not final_turn
+            and not _mentions_model(text, str(reverted["restored_model"]))
+          ):
+            reminded_regression = True
+            use_tools = None
+            messages.append(
+              {
+                "role": "user",
+                "content": (
+                  f"{revert_note}\nWrite your final interpretation for the restored "
+                  f"active model ({reverted['restored_model']}) using this fit result:\n"
+                  + json.dumps(state.last_fit, ensure_ascii=False, default=str)
+                ),
+              }
+            )
+            continue
+
         warnings = check_interpretation_numbers(text or None, state.last_fit)
         return RefinementOutcome(
           interpretation=text or None,
@@ -555,6 +610,14 @@ def refine_fit(
           }
         )
 
+  reverted = state.restore_best_if_regressed()
+  if reverted is not None:
+    note = _append_note(
+      note,
+      f"Reverted active model from {reverted['reverted_from']} "
+      f"(χ²/dof={reverted['reverted_from_chisq']}) to best fitted candidate "
+      f"{reverted['restored_model']} (χ²/dof={reverted['restored_chisq']}).",
+    )
   return RefinementOutcome(note=note, steps=steps, transcript=messages)
 
 

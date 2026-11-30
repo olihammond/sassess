@@ -135,6 +135,7 @@ def describe_features(data: Any) -> dict[str, Any]:
   }
 
   hints: list[str] = []
+  plateau_anisotropic = False
   if low_slope is not None:
     guinier = features["guinier"] or {}
     rolling_off = guinier.get("points_used", 0) >= 8 and -1.5 < low_slope <= -0.3
@@ -151,10 +152,20 @@ def describe_features(data: Any) -> dict[str, Any]:
         "(hardsphere for uncharged, hayter_msa for charged particles)."
       )
     elif low_slope > -0.3:
-      hints.append(
-        "Low-Q plateau: compact, non-interacting particles are plausible "
-        "(sphere, ellipsoid, core_shell_sphere)."
-      )
+      if decay_slope is not None and -2.5 < decay_slope < -0.7:
+        plateau_anisotropic = True
+        hints.append(
+          f"Low-Q plateau with intermediate-Q slope near {_round(decay_slope, 2):g} "
+          "(shallower than Porod -4): finite elongated, fibrillar, ribbon-like, or "
+          "flat/anisotropic structures are plausible (cylinder, elliptical_cylinder, "
+          "parallelepiped, triaxial_ellipsoid, flexible_cylinder, lamellar) rather "
+          "than compact spheres."
+        )
+      else:
+        hints.append(
+          "Low-Q plateau: compact, non-interacting particles are plausible "
+          "(sphere, ellipsoid, core_shell_sphere)."
+        )
     elif low_slope > -1.5:
       hints.append(
         "Low-Q slope near -1: elongated objects are plausible "
@@ -175,8 +186,21 @@ def describe_features(data: Any) -> dict[str, Any]:
       "An interference peak is present: consider a structure factor "
       "(hardsphere, hayter_msa) or an ordered/lamellar model."
     )
-  if decay_slope is not None and decay_slope < -3.5:
-    hints.append("Decay slope near -4: sharp particle interfaces (Porod law).")
+  if decay_slope is not None:
+    if decay_slope < -3.5:
+      hints.append("Decay slope near -4: sharp particle interfaces (Porod law).")
+    elif not plateau_anisotropic and -2.5 <= decay_slope < -1.5:
+      hints.append(
+        "Intermediate-Q decay slope near -2: flat, ribbon-like, or polymer-coil "
+        "structures are plausible (parallelepiped, elliptical_cylinder, lamellar, "
+        "polymer_excl_volume)."
+      )
+    elif not plateau_anisotropic and -1.5 <= decay_slope < -0.7:
+      hints.append(
+        "Intermediate-Q decay slope near -1: elongated rod- or fibril-like "
+        "structures are plausible (cylinder, flexible_cylinder, "
+        "elliptical_cylinder, parallelepiped)."
+      )
   if "di" not in arrays:
     hints.append(
       "No intensity uncertainties: fits weight each point by |I| (constant "
@@ -189,19 +213,29 @@ def describe_features(data: Any) -> dict[str, Any]:
 
 
 def baseline_models(features: dict[str, Any]) -> list[str]:
-  """Select 1-2 simple shapes consistent with the curve's low-Q behaviour."""
+  """Select 1-2 simple shapes consistent with the curve's low- and mid-Q behaviour."""
   slope = features.get("low_q_log_slope")
   if not isinstance(slope, (int, float)):
     return []
+  decay = features.get("decay_log_slope")
+  anisotropic_decay = isinstance(decay, (int, float)) and -2.5 < decay < -0.7
   if slope > 0.3:
     return ["sphere@hardsphere", "sphere@hayter_msa"]
   guinier = features.get("guinier")
   if guinier and guinier.get("points_used", 0) >= 8 and -1.5 < slope <= -0.3:
-    return ["sphere", "ellipsoid"]
+    return (
+      ["cylinder", "elliptical_cylinder"]
+      if anisotropic_decay
+      else ["sphere", "ellipsoid"]
+    )
   if slope > -0.3:
-    models = ["sphere", "ellipsoid"]
+    models = (
+      ["cylinder", "elliptical_cylinder"]
+      if anisotropic_decay
+      else ["sphere", "ellipsoid"]
+    )
   elif slope > -1.5:
-    models = ["cylinder", "ellipsoid"]
+    models = ["cylinder", "elliptical_cylinder"]
   elif slope > -2.7:
     models = ["lamellar", "cylinder"]
   else:

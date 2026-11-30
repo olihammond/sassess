@@ -331,14 +331,36 @@ def _trial_copy(fitter: IQuana) -> IQuana:
   return _load_fitter_json(_dump_fitter_json(fitter))
 
 
-def _fit_budget(fitter: IQuana) -> tuple[dict[str, Any], float, int]:
+def _fit_budget(
+  fitter: IQuana, *, budget_seconds: float = CANDIDATE_FIT_SECONDS
+) -> tuple[dict[str, Any], float, int]:
   fitter.calculate()
   timer = time.perf_counter()
   fitter.calculate()
   per_curve = max(time.perf_counter() - timer, 1e-4)
   free = sum(1 for row in fitter.params.values() if row.get("vary"))
-  steps = int(CANDIDATE_FIT_SECONDS / (per_curve * (free + 2)))
+  steps = int(budget_seconds / (per_curve * (free + 2)))
   return {"steps": max(2, min(steps, DEFAULT_FIT_STEPS))}, per_curve, free
+
+
+def _copy_free_params(source: IQuana, target: IQuana) -> None:
+  """Transfer fitted free parameter values from a fast pre-fit into ``target``."""
+  for name, row in target.params.items():
+    if not row.get("vary") or name not in source.params:
+      continue
+    val = source.params[name].get("value")
+    if not isinstance(val, (int, float)) or not math.isfinite(val):
+      continue
+    low, high = row.get("min"), row.get("max")
+    if isinstance(low, (int, float)) and math.isfinite(low):
+      val = max(val, float(low))
+    if isinstance(high, (int, float)) and math.isfinite(high):
+      val = min(val, float(high))
+    try:
+      target.set_param(str(name), value=float(val))
+    except Exception:
+      continue
+  solve_scale_background(target, keep_bounds=True)
 
 
 def _seed_from_guinier(
@@ -603,8 +625,7 @@ def _with_fitted_spread(
   fitter: IQuana,
   start: dict[str, Any] | None,
   fit_result: dict[str, Any],
-  options: dict[str, Any],
-) -> dict[str, Any]:
+) -> tuple[IQuana, dict[str, Any]]:
   spreads = (start or {}).get("polydispersity") or {}
   supported = {str(name) for name in fitter.get_polydisperse_parameters()}
   target = next(
@@ -616,20 +637,26 @@ def _with_fitted_spread(
     None,
   )
   if target is None:
-    return fit_result
+    return fitter, fit_result
   try:
-    fitter.enable_polydispersity(True)
-    fitter.set_pd_param(
+    trial = _trial_copy(fitter)
+    trial.enable_polydispersity(True)
+    trial.set_pd_param(
       target,
       pd_width=0.1,
       pd_type=str(spreads[target].get("distribution") or "schulz"),
       vary=True,
     )
+    pd_options, pd_cost, _ = _fit_budget(trial)
+    if pd_cost > RESTART_MAX_CURVE_SECONDS:
+      return fitter, fit_result
     with time_limit(CANDIDATE_METHOD_SECONDS):
-      refit = fitter.fit(engine="bumps", method="lm", **options)
+      refit = trial.fit(engine="bumps", method="lm", **pd_options)
   except Exception:
-    return fit_result
-  return refit if bic(refit) < bic(fit_result) - 2.0 else fit_result
+    return fitter, fit_result
+  if bic(refit) < bic(fit_result) - 2.0:
+    return trial, refit
+  return fitter, fit_result
 
 
 def _drop_fixed_polydispersity(
@@ -771,7 +798,43 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
       }
       methods = ("lm", "amoeba") if start is not None else ("amoeba", "lm")
       options, per_curve, free = _fit_budget(fitter)
+      prefit_fitter: IQuana | None = None
+      prefit_result: dict[str, Any] | None = None
+      prefit_converged = False
+
+      # Two-stage pre-fit for slow evaluations (typically multi-axis library PD or
+      # pinhole-smeared 2D integrals): find the parameter basin on a fast
+      # monodisperse/unsmeared copy first, then polish the full model.
       if options["steps"] < LIMITED_FIT_STEPS:
+        has_pd = fitter.is_polydispersity_enabled()
+        has_dq = "dq" in active_arrays(fitter.data)
+        if has_pd or has_dq:
+          try:
+            fast = _build_fitter(data, model, structure_factor, q_range)
+            plain_start = {**start, "polydispersity": {}} if start is not None else None
+            configure_candidate(
+              fast,
+              expression,
+              plain_start if has_pd else start,
+              fixed,
+              init=init,
+              bounds=bounds,
+              rg_hint=rg_hint,
+            )
+            if not has_pd and has_dq:
+              fast.set_resolution("none")
+            fast_options, fast_cost, _ = _fit_budget(fast)
+            if fast_cost < per_curve * 0.5:
+              with time_limit(CANDIDATE_METHOD_SECONDS):
+                fast_res = fast.fit(engine="bumps", method="lm", **fast_options)
+              _copy_free_params(fast, fitter)
+              prefit_converged = fast_options["steps"] >= LIMITED_FIT_STEPS
+              if has_pd:
+                prefit_fitter, prefit_result = fast, fast_res
+          except Exception:
+            pass
+
+      if options["steps"] < LIMITED_FIT_STEPS and not prefit_converged:
         notes.append(
           f"{expression} is slow to evaluate ({per_curve:.2f} s per curve): its "
           f"automatic fit was limited to {options['steps']} iterations."
@@ -787,6 +850,15 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
           continue
         if start is not None:
           break
+      if prefit_fitter is not None and prefit_result is not None:
+        if fit_result is None or bic(prefit_result) < bic(fit_result) - 2.0:
+          fitter, fit_result = prefit_fitter, prefit_result
+          per_curve = _fit_budget(fitter)[1]
+          candidate.pop("limited_iterations", None)
+          notes.append(
+            f"{expression} fit faster and better without the library's fixed "
+            "polydispersity (monodisperse pre-fit adopted)."
+          )
       if fit_result is None:
         raise RuntimeError("; ".join(notes) or "no fit result")
 
@@ -824,10 +896,8 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
               other_result = other.fit(engine="bumps", method="lm", **other_options)
           except Exception:
             continue
-          if has_spread:
-            other_result = _with_fitted_spread(
-              other, start, other_result, other_options
-            )
+          if has_spread and time.perf_counter() <= deadline:
+            other, other_result = _with_fitted_spread(other, start, other_result)
           other_bic = bic(other_result)
           if math.isfinite(other_bic) and other_bic < best_bic - 1e-4 * max(
             abs(best_bic), 1.0
@@ -957,6 +1027,7 @@ class AnalysisState:
   guided_best_model: str | None = None
   guided_analysis_json: str | None = None
   guided_summary: dict[str, Any] | None = None
+  guided_curve: np.ndarray | None = None
   conditional_on: list[str] = field(default_factory=list)
   fixed_after_fit: dict[str, Any] = field(default_factory=dict)
   unfitted_changes: list[str] = field(default_factory=list)
@@ -1210,6 +1281,8 @@ class AnalysisState:
       self.guided_best_model = winner["model"]
       self.guided_analysis_json = self.candidate_analyses.get(winner["model"])
       self.guided_summary = copy.deepcopy(self.last_fit)
+      curve = self.candidate_curves.get(winner["model"])
+      self.guided_curve = None if curve is None else np.asarray(curve, dtype=float)
     self.history.append(
       {
         "step": "guided_analysis",
@@ -1521,10 +1594,26 @@ class AnalysisState:
     self.last_fit = summary
     self.unfitted_changes = []
     if self.current_expression:
-      self.candidate_analyses[self.current_expression] = analysis_json
-      self.candidate_summaries[self.current_expression] = copy.deepcopy(summary)
-      self.candidate_curves[self.current_expression] = theory
-      self._upsert_candidate_row(self.current_expression, summary)
+      prev = self.candidate_summaries.get(self.current_expression)
+      prev_rchi2 = ((prev or {}).get("statistics") or {}).get("reduced_chisq")
+      new_rchi2 = (summary.get("statistics") or {}).get("reduced_chisq")
+      new_verdict = (summary.get("diagnostics") or {}).get("verdict")
+      # Preserve a substantially better existing fit for this same model expression
+      # so select_candidate() and the regression guard can still recover it.
+      regressed_same_model = (
+        prev is not None
+        and new_verdict == "poor"
+        and isinstance(prev_rchi2, (int, float))
+        and isinstance(new_rchi2, (int, float))
+        and math.isfinite(prev_rchi2)
+        and math.isfinite(new_rchi2)
+        and new_rchi2 > max(prev_rchi2 * 1.5, prev_rchi2 + 2.0)
+      )
+      if not regressed_same_model:
+        self.candidate_analyses[self.current_expression] = analysis_json
+        self.candidate_summaries[self.current_expression] = copy.deepcopy(summary)
+        self.candidate_curves[self.current_expression] = theory
+        self._upsert_candidate_row(self.current_expression, summary)
     self.history.append(
       {
         "step": "run_fit",
@@ -1538,6 +1627,100 @@ class AnalysisState:
     if clean:
       out["warnings"] = clean
     return out
+
+  def restore_best_if_regressed(self) -> dict[str, Any] | None:
+    """Revert the active model if an exploratory fit ended dramatically worse.
+
+    Never overrides a ``good`` or ``acceptable`` active fit (so physically
+    motivated model choices are preserved). Only triggers when the active fit
+    is ``poor`` (or missing) and a fitted candidate (or the guided winner) has
+    much lower reduced chi-squared.
+    """
+    active_expr = self.current_expression
+    active_stats = (self.last_fit or {}).get("statistics") or {}
+    active_rchi2 = active_stats.get("reduced_chisq")
+    active_verdict = ((self.last_fit or {}).get("diagnostics") or {}).get("verdict")
+    active_ok = isinstance(active_rchi2, (int, float)) and math.isfinite(active_rchi2)
+    if active_ok and active_verdict in ("good", "acceptable"):
+      return None
+
+    best_expr: str | None = None
+    best_rchi2: float = math.inf
+    best_source: str | None = None
+
+    top_cand = next(
+      (
+        c
+        for c in self.candidates
+        if "error" not in c
+        and c.get("model") in self.candidate_analyses
+        and isinstance(c.get("reduced_chisq"), (int, float))
+        and math.isfinite(float(c["reduced_chisq"]))
+      ),
+      None,
+    )
+    if top_cand is not None:
+      best_expr = str(top_cand["model"])
+      best_rchi2 = float(top_cand["reduced_chisq"])
+      best_source = "candidate"
+
+    guided_rchi2 = ((self.guided_summary or {}).get("statistics") or {}).get(
+      "reduced_chisq"
+    )
+    if (
+      self.guided_best_model
+      and self.guided_analysis_json
+      and self.guided_summary is not None
+      and isinstance(guided_rchi2, (int, float))
+      and math.isfinite(guided_rchi2)
+      and float(guided_rchi2) < best_rchi2
+    ):
+      best_expr = self.guided_best_model
+      best_rchi2 = float(guided_rchi2)
+      best_source = "guided"
+
+    if best_expr is None or not math.isfinite(best_rchi2):
+      return None
+
+    if (
+      active_rchi2 is not None
+      and math.isfinite(active_rchi2)
+      and active_rchi2 <= max(best_rchi2 * 2.0, best_rchi2 + 5.0)
+    ):
+      return None
+
+    if best_source == "guided" and self.guided_analysis_json is not None:
+      with quiet_science():
+        self.current_fitter = _load_fitter_json(self.guided_analysis_json)
+      self.current_expression = best_expr
+      self.last_fit = copy.deepcopy(self.guided_summary)
+      self.conditional_on = []
+      self.fixed_after_fit = {}
+      self.unfitted_changes = []
+      self.candidate_analyses[best_expr] = self.guided_analysis_json
+      if self.guided_summary is not None:
+        self.candidate_summaries[best_expr] = copy.deepcopy(self.guided_summary)
+        self._upsert_candidate_row(best_expr, self.guided_summary)
+      if self.guided_curve is not None:
+        self.candidate_curves[best_expr] = np.asarray(self.guided_curve, dtype=float)
+    else:
+      self.select_candidate(best_expr)
+
+    self.history.append(
+      {
+        "step": "restore_best_candidate",
+        "reverted_from": active_expr,
+        "reverted_from_chisq": active_rchi2,
+        "restored_model": best_expr,
+        "restored_chisq": best_rchi2,
+      }
+    )
+    return {
+      "reverted_from": active_expr,
+      "reverted_from_chisq": active_rchi2,
+      "restored_model": best_expr,
+      "restored_chisq": best_rchi2,
+    }
 
   def _upsert_candidate_row(self, expression: str, summary: dict[str, Any]) -> None:
     stats = summary["statistics"]

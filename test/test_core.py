@@ -14,7 +14,12 @@ from sassess.data import (
   load_example,
   serialize_data,
 )
-from sassess.diagnostics import assess_fit, describe_features, residual_diagnostics
+from sassess.diagnostics import (
+  assess_fit,
+  baseline_models,
+  describe_features,
+  residual_diagnostics,
+)
 from sassess.plotting import (
   fit_figure_html,
   html_figures_mode,
@@ -67,6 +72,17 @@ def test_load_example_and_describe_features() -> None:
   assert "hints" in features
   assert features["guinier"] is not None
   assert features["guinier"]["rg_angstrom"] > 0
+
+  # Plateau + intermediate-Q slope near -1.7 (ribbon/fibril) should NOT suggest spheres
+  q = np.geomspace(0.004, 0.5, 80)
+  ribbon_i = 15.0 / (1.0 + (q * 45.0) ** 2) ** 0.85 + 0.08
+  ribbon_features = describe_features(Data1D(x=q, y=ribbon_i, dy=0.03 * ribbon_i))
+  assert ribbon_features["low_q_log_slope"] > -0.3
+  assert -2.5 < ribbon_features["decay_log_slope"] < -0.7
+  joined = " ".join(ribbon_features["hints"])
+  assert "parallelepiped" in joined
+  assert "elliptical_cylinder" in joined
+  assert baseline_models(ribbon_features) == ["cylinder", "elliptical_cylinder"]
 
 
 def test_residual_diagnostics_and_verdict() -> None:

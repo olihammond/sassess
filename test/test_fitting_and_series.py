@@ -96,6 +96,69 @@ def _write_contrast_sphere_csv(
   return path
 
 
+def test_slow_polydisperse_parallelepiped_two_stage_prefit() -> None:
+  from sassess.data import serialize_data
+  from sassess.fitting import _fit_candidate_worker
+
+  # Generate a synthetic ribbon-like parallelepiped curve with pinhole dQ
+  q = np.geomspace(0.004, 0.5, 68)
+  dq = 0.05 * q
+  true_fitter = IQuana()
+  true_fitter.set_data(Data1D(x=q, y=np.ones_like(q), dy=0.03 * np.ones_like(q), dx=dq))
+  true_fitter.set_model("parallelepiped")
+  true_fitter.set_param("scale", value=0.05)
+  true_fitter.set_param("background", value=0.08)
+  true_fitter.set_param("length_a", value=12.0)
+  true_fitter.set_param("length_b", value=40.0)
+  true_fitter.set_param("length_c", value=180.0)
+  true_fitter.set_param("sld", value=1.0)
+  true_fitter.set_param("sld_solvent", value=6.0)
+  theory = np.asarray(true_fitter.calculate(), dtype=float)
+  rng = np.random.default_rng(19)
+  di = np.maximum(0.03 * theory, 1e-4)
+  obs = theory + rng.normal(0.0, di)
+  data = Data1D(x=q, y=obs, dy=di, dx=dq)
+
+  # Library start with slow 2-axis fixed polydispersity (~4.5s per curve if not pre-fitted)
+  slow_start = {
+    "parameters": {
+      "length_a": 18.0,
+      "length_b": 55.0,
+      "length_c": 140.0,
+      "sld": 1.0,
+      "sld_solvent": 6.0,
+    },
+    "polydispersity": {
+      "length_a": {"width": 0.25, "distribution": "gaussian"},
+      "length_b": {"width": 0.25, "distribution": "gaussian"},
+    },
+  }
+  out = _fit_candidate_worker(
+    {
+      "data": serialize_data(data),
+      "model": "parallelepiped",
+      "structure_factor": None,
+      "start": slow_start,
+      "origin": "curve library",
+      "fixed": {"sld": 1.0, "sld_solvent": 6.0},
+    }
+  )
+  cand = out["candidate"]
+  assert "error" not in cand
+  assert cand["verdict"] in ("good", "acceptable")
+  assert not cand.get("limited_iterations")
+  dims = sorted(
+    [
+      cand["fitted"]["length_a"],
+      cand["fitted"]["length_b"],
+      cand["fitted"]["length_c"],
+    ]
+  )
+  assert 8.0 < dims[0] < 16.0
+  assert 30.0 < dims[1] < 50.0
+  assert 140.0 < dims[2] < 220.0
+
+
 def test_user_models_sld_init_and_bounds(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
