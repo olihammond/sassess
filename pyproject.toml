@@ -12,9 +12,15 @@ dependencies = [
     "iquana==0.6.0",
     "bumps==1.0.3",
     "sasdata>=0.11",
+    "numpy>=1.26",
     "matplotlib>=3.8",
     "httpx>=0.27",
 ]
+
+[project.urls]
+Homepage = "https://github.com/olihammond/sassess"
+Repository = "https://github.com/olihammond/sassess"
+Issues = "https://github.com/olihammond/sassess/issues"
 
 [project.optional-dependencies]
 # Model suggestions ("Guess") from the Sassafras curve library.
@@ -38,7 +44,7 @@ sassess = "sassess.cli:main"
 where = ["src"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py311"
 line-length = 88
 src = ["src", "test"]
 indent-width = 2

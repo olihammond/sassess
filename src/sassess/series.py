@@ -26,8 +26,10 @@ from sassess.data import (
   drop_points_without_uncertainty,
   dropped_points_note,
   inspect_data,
+  invalid_points_note,
   load_file,
   quiet_science,
+  resolution_type,
   round_sig,
   serialize_data,
   time_limit,
@@ -80,6 +82,8 @@ def parse_per_file(text: str | None, count: int) -> dict[str, list[float]]:
       if not separator or not name.strip():
         raise ValueError
       numbers = [float(v) for v in values.split("/")]
+      if not all(math.isfinite(x) for x in numbers):
+        raise ValueError
     except ValueError:
       raise AssessmentError(
         f"per_file_parameters entry '{item.strip()}' must look like "
@@ -107,7 +111,10 @@ def _signal_to_noise(data: Any) -> float:
 
 def _match_point(per_file: dict[str, list[float]], datasets: list[Any]) -> float | None:
   solvent = next(
-    (values for name, values in per_file.items() if name.startswith("sld")), None
+    (
+      values for name, values in per_file.items() if "solvent" in name and "sld" in name
+    ),
+    None,
   )
   if solvent is None:
     return None
@@ -168,7 +175,7 @@ def _build_joint(
     fitter.set_model(model)
     if structure_factor:
       fitter.set_structure_factor(structure_factor)
-    if "dq" not in active_arrays(fitter.data):
+    if resolution_type(fitter.data) == "none":
       fitter.set_resolution("none")
     known = {**fixed, **{name: values[index] for name, values in per_file.items()}}
     configure_candidate(
@@ -181,7 +188,7 @@ def _build_joint(
       fit_contrast=False,
     )
     for name, value in trial.items():
-      if name in fitter.params:
+      if name in fitter.params and name not in known:
         val = float(value)
         if name in bounds_map:
           lo, hi = bounds_map[name]
@@ -209,76 +216,88 @@ def _build_joint(
             max=max(sld_high, start_val),
             vary=True,
           )
-    solve_scale_background(fitter, keep_bounds=False)
+    if "scale" not in known and "background" not in known:
+      solve_scale_background(fitter, keep_bounds=False)
+    elif "background" not in known:
+      _resolve_background(fitter)
     fitters.append(fitter)
 
+  scale_fixed = "scale" in fixed or "scale" in per_file
+  bg_fixed = "background" in fixed or "background" in per_file
   cap = scale_limit(expression)
   ceiling = math.inf if cap is None else cap
-  share_scale = bool(per_file) and "scale" in fitters[0].params
-  if "scale" in bounds_map:
-    lo, hi = bounds_map["scale"]
-    for fitter in fitters:
-      raw_scale = (
-        init_map["scale"]
+  share_scale = bool(per_file) and not scale_fixed and "scale" in fitters[0].params
+  if not scale_fixed and "scale" in fitters[0].params:
+    if "scale" in bounds_map:
+      lo, hi = bounds_map["scale"]
+      for fitter in fitters:
+        raw_scale = (
+          init_map["scale"]
+          if "scale" in init_map
+          else float(fitter.params["scale"]["value"])
+        )
+        val = min(max(raw_scale, lo), hi)
+        fitter.set_param("scale", value=val, min=lo, max=hi, vary=True)
+        if share_scale and not bg_fixed:
+          _resolve_background(fitter)
+    elif share_scale:
+      scales = [float(f.params["scale"]["value"]) for f in fitters]
+      scale = (
+        min(init_map["scale"], ceiling)
         if "scale" in init_map
-        else float(fitter.params["scale"]["value"])
+        else min(
+          float(np.median([v for v in scales if v > 0] or [1.0])),
+          ceiling,
+        )
       )
-      val = min(max(raw_scale, lo), hi)
-      fitter.set_param("scale", value=val, min=lo, max=hi, vary=True)
-      if share_scale:
-        _resolve_background(fitter)
-  elif share_scale:
-    scales = [float(f.params["scale"]["value"]) for f in fitters]
-    scale = (
-      min(init_map["scale"], ceiling)
-      if "scale" in init_map
-      else min(
-        float(np.median([v for v in scales if v > 0] or [1.0])),
-        ceiling,
-      )
-    )
-    for fitter in fitters:
-      fitter.set_param(
-        "scale",
-        value=scale,
-        min=scale / 100.0,
-        max=min(scale * 100.0, ceiling),
-        vary=True,
-      )
-      _resolve_background(fitter)
-  else:
-    for fitter in fitters:
-      value = (
-        float(init_map["scale"])
-        if "scale" in init_map
-        else float(fitter.params["scale"]["value"])
-      )
-      if value > 0:
-        value = min(value, ceiling)
+      for fitter in fitters:
         fitter.set_param(
           "scale",
-          value=value,
-          min=value / 100.0,
-          max=min(value * 100.0, ceiling),
+          value=scale,
+          min=scale / 100.0,
+          max=min(scale * 100.0, ceiling),
           vary=True,
         )
-  for fitter in fitters:
-    value = (
-      float(init_map["background"])
-      if "background" in init_map
-      else float(fitter.params["background"]["value"])
-    )
-    if "background" in bounds_map:
-      lo, hi = bounds_map["background"]
-      fitter.set_param(
-        "background", value=min(max(value, lo), hi), min=lo, max=hi, vary=True
-      )
+        if not bg_fixed:
+          _resolve_background(fitter)
     else:
-      arrays = active_arrays(fitter.data)
-      span = max(abs(value), float(np.median(np.abs(arrays["i"]))) * 1e-2, 1e-6)
-      fitter.set_param(
-        "background", value=value, min=value - 5 * span, max=value + 5 * span, vary=True
+      for fitter in fitters:
+        value = (
+          float(init_map["scale"])
+          if "scale" in init_map
+          else float(fitter.params["scale"]["value"])
+        )
+        if value > 0:
+          value = min(value, ceiling)
+          fitter.set_param(
+            "scale",
+            value=value,
+            min=value / 100.0,
+            max=min(value * 100.0, ceiling),
+            vary=True,
+          )
+  if not bg_fixed and "background" in fitters[0].params:
+    for fitter in fitters:
+      value = (
+        float(init_map["background"])
+        if "background" in init_map
+        else float(fitter.params["background"]["value"])
       )
+      if "background" in bounds_map:
+        lo, hi = bounds_map["background"]
+        fitter.set_param(
+          "background", value=min(max(value, lo), hi), min=lo, max=hi, vary=True
+        )
+      else:
+        arrays = active_arrays(fitter.data)
+        span = max(abs(value), float(np.median(np.abs(arrays["i"]))) * 1e-2, 1e-6)
+        fitter.set_param(
+          "background",
+          value=value,
+          min=value - 5 * span,
+          max=value + 5 * span,
+          vary=True,
+        )
 
   joint = MultiFitter()
   for index, fitter in enumerate(fitters):
@@ -430,12 +449,19 @@ def _fit_series_worker(payload: dict[str, Any]) -> dict[str, Any]:
         active_arrays(best_joint[f"d{i + 1}"].data)["q"].size
         for i in range(len(labels))
       )
+      calibrated = all(
+        "di" in active_arrays(best_joint[f"d{i + 1}"].data) for i in range(len(labels))
+      )
       n_points = int(best_res.get("n_points") or total_pts)
       n_free = int(best_res.get("n_free") or 0)
       dof = max(n_points - n_free, 1)
       reduced = float(best_res.get("reduced_chisq") or (chisq / dof))
       score_bic = chisq + n_free * math.log(max(n_points, 1))
-      if reduced <= REDUCED_CHISQ_GOOD:
+      if not math.isfinite(reduced):
+        verdict = "unknown"
+      elif not calibrated:
+        verdict = "uncalibrated"
+      elif reduced <= REDUCED_CHISQ_GOOD:
         verdict = "good"
       elif reduced <= REDUCED_CHISQ_ACCEPTABLE:
         verdict = "acceptable"
@@ -569,16 +595,40 @@ def run_series_analysis(
     raise AssessmentError(
       "Use either --models (fit only those models) or --extra-models (add to curve-library screening), not both."
     )
+  if q_min is not None and (not math.isfinite(q_min) or q_min <= 0):
+    raise AssessmentError(f"q_min must be a positive finite number (got {q_min}).")
+  if q_max is not None and (not math.isfinite(q_max) or q_max <= 0):
+    raise AssessmentError(f"q_max must be a positive finite number (got {q_max}).")
+  if q_min is not None and q_max is not None and q_min >= q_max:
+    raise AssessmentError(
+      f"q_min ({q_min:g}) must be strictly less than q_max ({q_max:g})."
+    )
   notes: list[str] = []
   datasets: list[Any] = []
   labels: list[str] = []
 
   with quiet_science(notes):
     for item in files:
-      data, _meta = load_file(Path(item))
-      cleaned, dropped = drop_points_without_uncertainty(data)
+      data, meta = load_file(Path(item))
+      data_meta = meta.get("data") or {}
+      n_invalid = int(data_meta.get("excluded_invalid_points") or 0)
+      dropped = list(data_meta.get("excluded_points_without_dI") or [])
+      cleaned = data
+      if not dropped:
+        cleaned, extra_dropped = drop_points_without_uncertainty(cleaned)
+        dropped.extend(extra_dropped)
+      if n_invalid:
+        notes.append(f"{Path(item).name}: {invalid_points_note(n_invalid)}")
       if dropped:
         notes.append(f"{Path(item).name}: {dropped_points_note(dropped)}")
+      probe = IQuana()
+      configure_fitter_data(probe, cleaned, q_min=q_min, q_max=q_max)
+      active_n = inspect_data(probe.data)["points_active"]
+      if active_n < 5:
+        raise AssessmentError(
+          f"{Path(item).name} has only {active_n} active point(s) in the requested Q range "
+          "(at least 5 are required)."
+        )
       datasets.append(cleaned)
       labels.append(Path(item).name)
 
@@ -608,8 +658,12 @@ def run_series_analysis(
       on_progress(f"Searching curve library on reference curve ({labels[ref_idx]})…")
     try:
       with quiet_science():
-        guess = suggest_models(ref_probe.data, top=max(count, 5), starting_values=count)
-      suggestions = list(guess["suggestions"])
+        guess = suggest_models(
+          ref_probe.data, top=max(count + 2, 6), starting_values=count
+        )
+      suggestions = [
+        item for item in guess["suggestions"] if item.get("loadable", True)
+      ]
     except GuessUnavailable as exc:
       notes.append(str(exc))
 

@@ -8,6 +8,7 @@ execution for single candidates or ``workers=1``.
 
 from __future__ import annotations
 
+import builtins
 import concurrent.futures
 import copy
 import math
@@ -31,10 +32,12 @@ from sassess.data import (
   drop_points_without_uncertainty,
   dropped_points_note,
   inspect_data,
+  invalid_points_note,
   load_example,
   load_file,
   normalize_value,
   quiet_science,
+  resolution_type,
   round_sig,
   serialize_data,
   time_limit,
@@ -86,6 +89,10 @@ DEGENERATE_CORRELATION = 0.999
 PREFACTOR_NAMES = ("volfraction", "vol_frac")
 PREFACTOR_CORRELATION = 0.95
 STRONG_CORRELATION = 0.95
+VALID_FIT_METHODS = frozenset({"lm", "amoeba", "de"})
+VALID_PD_DISTRIBUTIONS = frozenset(
+  {"gaussian", "schulz", "lognormal", "rectangle", "boltzmann", "uniform"}
+)
 
 SINGLE_SHELL_COUNTERPART = {
   "multilayer_vesicle": ("n_shells", "vesicle"),
@@ -494,10 +501,15 @@ def configure_candidate(
   if not values:
     _seed_from_guinier(fitter, expression, rg_hint, {**known, **user_init})
   if not values or known or user_init:
-    solve_scale_background(fitter)
+    solve_scale_background(
+      fitter,
+      fix_scale="scale" in known,
+      fix_background="background" in known,
+    )
 
   limits = hard_limits(expression)
   spread = 4.0 if start is not None else 10.0
+  scale_spread = 10.0 if start is not None else 100.0
   arrays = active_arrays(fitter.data)
   typical = float(np.median(np.abs(arrays["i"]))) if arrays["i"].size else 1.0
   free_names = list(default_free_parameters(fitter, expression))
@@ -515,7 +527,7 @@ def configure_candidate(
     elif name == "scale":
       if value <= 0:
         continue
-      low, high = value / 10.0, value * 10.0
+      low, high = value / scale_spread, value * scale_spread
     elif value > 0:
       low, high = value / spread, value * spread
     elif name in user_init:
@@ -534,7 +546,7 @@ def configure_candidate(
         continue
       fitter.set_param(name, value=value, min=low, max=high, vary=True)
       continue
-    if not low < value < high:
+    if not (low < high and low <= value <= high):
       continue
     fitter.set_param(name, min=low, max=high, vary=True)
 
@@ -654,7 +666,16 @@ def _with_fitted_spread(
       refit = trial.fit(engine="bumps", method="lm", **pd_options)
   except Exception:
     return fitter, fit_result
-  if bic(refit) < bic(fit_result) - 2.0:
+  width = float(_safe_pd_param(trial, target).get("pd") or 0.0)
+  if width <= 1e-3:
+    return fitter, fit_result
+  reduced = float(fit_result.get("reduced_chisq") or 1.0)
+  scale = reduced if (math.isfinite(reduced) and reduced > 2.0) else 1.0
+  base_chisq = float(fit_result.get("chisq") or math.inf)
+  trial_chisq = float(refit.get("chisq") or math.inf)
+  points = max(float(fit_result.get("n_points") or 1.0), 1.0)
+  delta_bic = (trial_chisq - base_chisq) / scale + math.log(points)
+  if math.isfinite(delta_bic) and delta_bic < -2.0:
     return trial, refit
   return fitter, fit_result
 
@@ -756,7 +777,7 @@ def _build_fitter(
   fitter.set_model(model)
   if structure_factor:
     fitter.set_structure_factor(structure_factor)
-  if "dq" not in active_arrays(fitter.data):
+  if resolution_type(fitter.data) == "none":
     fitter.set_resolution("none")
   return fitter
 
@@ -807,8 +828,8 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
       # monodisperse/unsmeared copy first, then polish the full model.
       if options["steps"] < LIMITED_FIT_STEPS:
         has_pd = fitter.is_polydispersity_enabled()
-        has_dq = "dq" in active_arrays(fitter.data)
-        if has_pd or has_dq:
+        has_res = resolution_type(fitter.data) != "none"
+        if has_pd or has_res:
           try:
             fast = _build_fitter(data, model, structure_factor, q_range)
             plain_start = {**start, "polydispersity": {}} if start is not None else None
@@ -821,7 +842,7 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
               bounds=bounds,
               rg_hint=rg_hint,
             )
-            if not has_pd and has_dq:
+            if not has_pd and has_res:
               fast.set_resolution("none")
             fast_options, fast_cost, _ = _fit_budget(fast)
             if fast_cost < per_curve * 0.5:
@@ -850,10 +871,12 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
           continue
         if start is not None:
           break
+      prefit_adopted = False
       if prefit_fitter is not None and prefit_result is not None:
         if fit_result is None or bic(prefit_result) < bic(fit_result) - 2.0:
           fitter, fit_result = prefit_fitter, prefit_result
           per_curve = _fit_budget(fitter)[1]
+          prefit_adopted = True
           candidate.pop("limited_iterations", None)
           notes.append(
             f"{expression} fit faster and better without the library's fixed "
@@ -867,7 +890,9 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
       if free >= 2 and (per_curve <= RESTART_MAX_CURVE_SECONDS or has_spread):
         best_bic = bic(fit_result)
         deadline = time.perf_counter() + RESTART_SECONDS
-        trials: list[dict[str, float]] = [{}] if has_spread else []
+        trials: list[dict[str, float]] = (
+          [] if prefit_adopted else ([{}] if has_spread else [])
+        )
         trials += alternative_starts(fitter.params, expression, EXTRA_STARTS)
         plain = {**start, "polydispersity": {}} if start is not None else None
         for trial in trials:
@@ -886,7 +911,16 @@ def _fit_candidate_worker(payload: dict[str, Any]) -> dict[str, Any]:
               rg_hint=rg_hint,
             )
             for name, value in trial.items():
-              other.set_param(name, value=value)
+              if name not in other.params:
+                continue
+              row = other.params[name]
+              lo, hi = row.get("min"), row.get("max")
+              val = float(value)
+              if isinstance(lo, (int, float)) and math.isfinite(lo):
+                val = max(val, float(lo))
+              if isinstance(hi, (int, float)) and math.isfinite(hi):
+                val = min(val, float(hi))
+              other.set_param(name, value=val)
             rescale_contrast(other)
             solve_scale_background(other, keep_bounds=True)
             other_options, other_cost, _ = _fit_budget(other)
@@ -1052,10 +1086,20 @@ class AnalysisState:
   def _from_loaded(
     cls, data: Any, provenance: dict[str, Any], notes: list[str]
   ) -> AnalysisState:
-    cleaned, dropped = drop_points_without_uncertainty(data)
+    prov_data = provenance.get("data") or {}
+    dropped = list(prov_data.get("excluded_points_without_dI") or [])
+    n_invalid = int(prov_data.get("excluded_invalid_points") or 0)
+    cleaned = data
+    if not dropped:
+      cleaned, extra_dropped = drop_points_without_uncertainty(cleaned)
+      dropped.extend(extra_dropped)
+    if n_invalid:
+      notes.append(invalid_points_note(n_invalid))
     if dropped:
       notes.append(dropped_points_note(dropped))
     info = inspect_data(cleaned)
+    if n_invalid:
+      info["excluded_invalid_points"] = n_invalid
     if dropped:
       info["excluded_points_without_dI"] = dropped
     features = describe_features(cleaned)
@@ -1170,7 +1214,7 @@ class AnalysisState:
         with quiet_science():
           guess = suggest_models(
             self._probe_data(),
-            top=max(count, 5),
+            top=max(count + 2, 6),
             starting_values=count,
           )
         self.suggestions = list(guess["suggestions"])
@@ -1188,7 +1232,10 @@ class AnalysisState:
           **guess_status(),
         }
 
-      for item in self.suggestions[:count]:
+      loadable_suggestions = [
+        item for item in self.suggestions if item.get("loadable", True)
+      ]
+      for item in loadable_suggestions[:count]:
         add(
           item["model"],
           item.get("structure_factor"),
@@ -1256,6 +1303,13 @@ class AnalysisState:
     self.candidate_summaries.clear()
     self.candidate_analyses.clear()
     self.candidate_curves.clear()
+    self.current_fitter = None
+    self.current_expression = None
+    self.last_fit = None
+    self.guided_best_model = None
+    self.guided_analysis_json = None
+    self.guided_summary = None
+    self.guided_curve = None
     extra_notes: list[str] = []
 
     for item in results:
@@ -1369,6 +1423,10 @@ class AnalysisState:
     fixed_parameters: str | None = None,
   ) -> dict[str, Any]:
     """Replace the active model with a new sasmodels form/structure factor."""
+    if structure_factor is None and "@" in model:
+      form, _, sf = model.partition("@")
+      model = form.strip()
+      structure_factor = sf.strip() or None
     validate_model_names(model, structure_factor)
     expression = expression_of(model, structure_factor)
     extra_fixed = parse_fixed_parameters(fixed_parameters)
@@ -1395,6 +1453,7 @@ class AnalysisState:
       )
     self.current_fitter = fitter
     self.current_expression = expression
+    self.last_fit = None
     self.conditional_on = []
     self.fixed_after_fit = {}
     self.unfitted_changes.append(f"model changed to {expression}")
@@ -1469,12 +1528,53 @@ class AnalysisState:
       raise AssessmentError(
         f"Unknown parameter '{name}'. Available: {', '.join(fitter.params)}."
       )
+    for label, num in (("value", value), ("min", min), ("max", max)):
+      if num is not None and not math.isfinite(float(num)):
+        raise AssessmentError(f"Parameter '{name}' {label} must be finite.")
     cap = scale_limit(self.current_expression) if name == "scale" else None
     if cap is not None:
       if max is not None and max > cap:
         max = cap
       if value is not None and value > cap:
         value = cap
+
+    cur = fitter.params[name]
+    cur_min = cur.get("min")
+    cur_max = cur.get("max")
+    hard_low, hard_high = (
+      hard_limits(self.current_expression).get(name, (-math.inf, math.inf))
+      if self.current_expression
+      else (-math.inf, math.inf)
+    )
+    if cap is not None:
+      hard_high = builtins.min(hard_high, cap)
+
+    eff_min = float(min) if min is not None else cur_min
+    eff_max = float(max) if max is not None else cur_max
+    if min is not None and max is not None and float(min) >= float(max):
+      raise AssessmentError(
+        f"Invalid bounds for '{name}': min ({min:g}) must be less than max ({max:g})."
+      )
+    if value is not None:
+      v = float(value)
+      if min is None and eff_min is not None and v < float(eff_min):
+        min = builtins.max(v, hard_low) if hard_low <= v else float(eff_min)
+        eff_min = min
+      if max is None and eff_max is not None and v > float(eff_max):
+        max = builtins.min(v, hard_high) if v <= hard_high else float(eff_max)
+        eff_max = max
+    if (
+      eff_min is not None
+      and eff_max is not None
+      and math.isfinite(float(eff_min))
+      and math.isfinite(float(eff_max))
+      and float(eff_min) >= float(eff_max)
+    ):
+      raise AssessmentError(
+        f"Invalid bounds for '{name}': min ({float(eff_min):g}) must be less than "
+        f"max ({float(eff_max):g})."
+      )
+
     kwargs: dict[str, Any] = {}
     if value is not None:
       kwargs["value"] = float(value)
@@ -1515,23 +1615,34 @@ class AnalysisState:
         f"'{parameter}' does not support polydispersity. Supported: "
         + (", ".join(supported) or "none")
       )
+    pd_width = float(width)
+    if not math.isfinite(pd_width) or pd_width < 0.0 or pd_width > 1.0:
+      raise AssessmentError(
+        f"Polydispersity width for '{parameter}' must be between 0 and 1 (got {width})."
+      )
+    dist = distribution.strip().lower() or "gaussian"
+    if dist not in VALID_PD_DISTRIBUTIONS:
+      raise AssessmentError(
+        f"Unknown polydispersity distribution '{distribution}'. "
+        f"Supported: {', '.join(sorted(VALID_PD_DISTRIBUTIONS))}."
+      )
     with quiet_science():
       fitter.enable_polydispersity(True)
       fitter.set_pd_param(
         parameter,
-        pd_width=float(width),
-        pd_type=distribution.strip() or "gaussian",
+        pd_width=pd_width,
+        pd_type=dist,
         vary=bool(vary),
       )
     self.unfitted_changes.append(
-      f"polydispersity {parameter}: width={width}, distribution={distribution}, vary={vary}"
+      f"polydispersity {parameter}: width={pd_width}, distribution={dist}, vary={vary}"
     )
     self.history.append(
       {
         "step": "set_polydispersity",
         "parameter": parameter,
-        "width": width,
-        "distribution": distribution,
+        "width": pd_width,
+        "distribution": dist,
         "vary": vary,
       }
     )
@@ -1544,10 +1655,27 @@ class AnalysisState:
     self, *, q_min: float | None = None, q_max: float | None = None
   ) -> dict[str, Any]:
     """Restrict (or reset when both are None) the fitted Q range."""
+    if q_min is not None and (not math.isfinite(q_min) or q_min <= 0):
+      raise AssessmentError(f"q_min must be a positive finite number (got {q_min}).")
+    if q_max is not None and (not math.isfinite(q_max) or q_max <= 0):
+      raise AssessmentError(f"q_max must be a positive finite number (got {q_max}).")
+    if q_min is not None and q_max is not None and q_min >= q_max:
+      raise AssessmentError(
+        f"q_min ({q_min:g}) must be strictly less than q_max ({q_max:g})."
+      )
+    previous_q_range = dict(self.q_range)
     self.q_range = {"q_min": q_min, "q_max": q_max}
     with quiet_science():
       probe = self._probe_data()
-      self.data_info = inspect_data(probe)
+      probe_info = inspect_data(probe)
+    if probe_info["points_active"] < 5:
+      self.q_range = previous_q_range
+      raise AssessmentError(
+        f"Q range [{q_min}, {q_max}] leaves only {probe_info['points_active']} "
+        "active point(s); at least 5 are required."
+      )
+    with quiet_science():
+      self.data_info = probe_info
       self.features = describe_features(probe)
       if self.current_fitter is not None:
         if q_min is None and q_max is None:
@@ -1570,11 +1698,18 @@ class AnalysisState:
       raise AssessmentError(
         "No parameter is set to vary. Set vary=true on at least one parameter first."
       )
+    chosen = method.strip().lower() or "lm"
+    if chosen not in VALID_FIT_METHODS:
+      raise AssessmentError(
+        f"Unknown fit method '{method}'. Choose one of: {', '.join(sorted(VALID_FIT_METHODS))}."
+      )
     notes: list[str] = []
-    chosen = method.strip() or "lm"
     try:
-      with quiet_science(notes), time_limit(FIT_SECONDS):
-        fit_result = fitter.fit(engine="bumps", method=chosen)
+      with quiet_science(notes):
+        budget_opts, _, _ = _fit_budget(fitter, budget_seconds=FIT_SECONDS * 0.7)
+        fit_kwargs = budget_opts if budget_opts["steps"] < DEFAULT_FIT_STEPS else {}
+        with time_limit(FIT_SECONDS):
+          fit_result = fitter.fit(engine="bumps", method=chosen, **fit_kwargs)
     except FitTimeout as exc:
       raise AssessmentError(
         f"The fit {exc} and was stopped. Try method='amoeba' or tighter bounds."
@@ -1642,6 +1777,10 @@ class AnalysisState:
     active_verdict = ((self.last_fit or {}).get("diagnostics") or {}).get("verdict")
     active_ok = isinstance(active_rchi2, (int, float)) and math.isfinite(active_rchi2)
     if active_ok and active_verdict in ("good", "acceptable"):
+      # If the LLM made parameter/PD tweaks without calling run_fit, restore the
+      # clean fitted state so analysis.json, plot, and reported numbers stay in sync.
+      if self.unfitted_changes and active_expr in self.candidate_analyses:
+        self.select_candidate(active_expr)
       return None
 
     best_expr: str | None = None
@@ -1682,11 +1821,18 @@ class AnalysisState:
     if best_expr is None or not math.isfinite(best_rchi2):
       return None
 
+    threshold = (
+      best_rchi2 * 2.0
+      if active_verdict == "uncalibrated"
+      else max(best_rchi2 * 2.0, best_rchi2 + 5.0)
+    )
     if (
       active_rchi2 is not None
       and math.isfinite(active_rchi2)
-      and active_rchi2 <= max(best_rchi2 * 2.0, best_rchi2 + 5.0)
+      and active_rchi2 <= threshold
     ):
+      if self.unfitted_changes and active_expr in self.candidate_analyses:
+        self.select_candidate(active_expr)
       return None
 
     if best_source == "guided" and self.guided_analysis_json is not None:

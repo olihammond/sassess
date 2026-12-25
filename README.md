@@ -178,7 +178,7 @@ temperature = 0.0
 max_steps = 12
 ```
 
-Environment variables (`SASSESS_MODEL`, `SASSESS_BASE_URL`, `SASSESS_HTML_FIGURES`, `SASSESS_WORKERS`) override config file values, and CLI flags override everything.
+Environment variables (`SASSESS_MODEL`, `SASSESS_BASE_URL`, `SASSESS_API_KEY`, `SASSESS_TIMEOUT`, `SASSESS_HTML_FIGURES`, `SASSESS_WORKERS`, `SASSESS_SCALE_MAX`, `SASSESS_GUESS`) override config file values, and CLI flags override everything.
 
 ## Development
 

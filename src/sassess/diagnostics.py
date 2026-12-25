@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from sassess.data import active_arrays
+from sassess.data import active_arrays, resolution_type
 
 REDUCED_CHISQ_GOOD = 2.0
 REDUCED_CHISQ_ACCEPTABLE = 5.0
@@ -117,7 +117,12 @@ def describe_features(data: Any) -> dict[str, Any]:
 
   excess = intensity - background
   top = float(np.max(excess)) if np.any(excess > 0) else 0.0
-  decay = (excess < 0.5 * top) & (excess > 0.02 * top) if top > 0 else excess > 0
+  if top > 0:
+    peak_idx = int(np.argmax(excess))
+    after_peak = np.arange(q.size) >= peak_idx
+    decay = after_peak & (excess < 0.5 * top) & (excess > 0.02 * top)
+  else:
+    decay = excess > 0
   decay_slope = _log_slope(q[decay], excess[decay]) if np.sum(decay) >= 5 else None
 
   features: dict[str, Any] = {
@@ -206,7 +211,7 @@ def describe_features(data: Any) -> dict[str, Any]:
       "No intensity uncertainties: fits weight each point by |I| (constant "
       "relative error) and chi-squared is not statistically calibrated."
     )
-  if "dq" not in arrays:
+  if resolution_type(data) == "none":
     hints.append("No Q-resolution column: models are evaluated unsmeared.")
   features["hints"] = hints
   return features

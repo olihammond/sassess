@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from sassess.config import LLMConfig
+from sassess.data import AssessmentError
 from sassess.fitting import AnalysisState, model_info
 
 MAX_TOOL_RESULT_CHARS = 8_000
@@ -199,7 +200,7 @@ _MUTATING_TOOLS = frozenset(
 
 _TEXT_TOOL_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 _HARMONY_TOOL_CALL = re.compile(
-  r"to=functions\.([a-zA-Z0-9_]+).*?<\|message\|>\s*(\{.*?\})(?:\s*<\|(?:call|end|return)\|>|$)",
+  r"to=functions\.([a-zA-Z0-9_]+)(?:(?!<\|channel\|>).)*?<\|message\|>\s*(\{.*?\})(?:\s*<\|(?:call|end|return)\|>|$)",
   re.DOTALL,
 )
 _FENCED_JSON = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
@@ -289,35 +290,64 @@ def decode_arguments(arguments: Any) -> dict[str, Any] | str:
   return "Tool arguments must be a JSON object."
 
 
+def _require_str(args: dict[str, Any], key: str, tool: str) -> str:
+  value = args.get(key)
+  if not isinstance(value, str) or not value.strip():
+    raise AssessmentError(f"{tool} requires non-empty string argument '{key}'.")
+  return value.strip()
+
+
+def _optional_float(args: dict[str, Any], key: str, tool: str) -> float | None:
+  value = args.get(key)
+  if value is None:
+    return None
+  try:
+    return float(value)
+  except (TypeError, ValueError):
+    raise AssessmentError(f"{tool} argument '{key}' must be a number.") from None
+
+
 def dispatch_tool(
   state: AnalysisState, name: str, args: dict[str, Any]
 ) -> dict[str, Any]:
   """Execute one tool directly in-process against ``state``."""
   if name == "select_candidate":
-    return state.select_candidate(str(args["model"]))
+    return state.select_candidate(_require_str(args, "model", name))
   if name == "set_model":
+    sf = args.get("structure_factor")
     return state.set_model(
-      str(args["model"]), structure_factor=args.get("structure_factor")
+      _require_str(args, "model", name),
+      structure_factor=str(sf).strip() if isinstance(sf, str) and sf.strip() else None,
     )
   if name == "set_parameter":
+    vary = args.get("vary")
+    if vary is not None and not isinstance(vary, bool):
+      raise AssessmentError("set_parameter argument 'vary' must be a boolean.")
     return state.set_parameter(
-      str(args["name"]),
-      value=args.get("value"),
-      min=args.get("min"),
-      max=args.get("max"),
-      vary=args.get("vary"),
+      _require_str(args, "name", name),
+      value=_optional_float(args, "value", name),
+      min=_optional_float(args, "min", name),
+      max=_optional_float(args, "max", name),
+      vary=vary,
     )
   if name == "set_polydispersity":
+    width = _optional_float(args, "width", name)
+    if width is None:
+      raise AssessmentError("set_polydispersity requires numeric argument 'width'.")
     return state.set_polydispersity(
-      str(args["parameter"]),
-      width=float(args["width"]),
+      _require_str(args, "parameter", name),
+      width=width,
       distribution=str(args.get("distribution") or "gaussian"),
       vary=bool(args.get("vary", False)),
     )
   if name == "run_fit":
     return state.run_fit(method=str(args.get("method") or "lm"))
   if name == "get_model_info":
-    return model_info(str(args["model"]), structure_factor=args.get("structure_factor"))
+    sf = args.get("structure_factor")
+    return model_info(
+      _require_str(args, "model", name),
+      structure_factor=str(sf).strip() if isinstance(sf, str) and sf.strip() else None,
+    )
   if name == "get_status":
     return state.status()
   return {"error": f"Unknown tool '{name}'."}
@@ -352,6 +382,12 @@ def _chat(
     raise ValueError(f"Unexpected chat response: {str(body)[:300]}") from exc
 
 
+_NON_FITTED_CONTEXT = re.compile(
+  r"(?:polydispersity|pd|initial|starting|guess|bound|bounds|min|max|limit|fixed)\s*$",
+  re.IGNORECASE,
+)
+
+
 def check_interpretation_numbers(
   interpretation: str | None, fit: dict[str, Any] | None
 ) -> list[str]:
@@ -369,10 +405,13 @@ def check_interpretation_numbers(
       continue
     escaped = re.escape(name).replace("_", "[_ ]")
     pattern = re.compile(
-      rf"\b{escaped}\b\s*(?:=|:|is|of|≈)?\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
+      rf"\b{escaped}\b\s*(?:=|:|is|of|≈|~)?\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
       re.IGNORECASE,
     )
     for match in pattern.finditer(interpretation):
+      prefix = interpretation[max(0, match.start() - 28) : match.start()]
+      if _NON_FITTED_CONTEXT.search(prefix):
+        continue
       try:
         quoted = float(match.group(1))
       except ValueError:
@@ -396,6 +435,19 @@ def _mentions_model(text: str, expression: str) -> bool:
     return True
   form = re.sub(r"[\s_\-]+", " ", expression.partition("@")[0].lower()).strip()
   return bool(form) and form in norm_text
+
+
+def _format_revert_note(reverted: dict[str, Any]) -> str:
+  from_chisq = reverted.get("reverted_from_chisq")
+  from_label = (
+    f"χ²/dof={from_chisq}" if isinstance(from_chisq, (int, float)) else "unfitted"
+  )
+  return (
+    f"Reverted active model from {reverted['reverted_from']} ({from_label}) "
+    f"to best fitted candidate {reverted['restored_model']} "
+    f"(χ²/dof={reverted['restored_chisq']}) because the exploratory fit was "
+    "dramatically worse."
+  )
 
 
 def _append_note(existing: str | None, addition: str) -> str:
@@ -458,7 +510,7 @@ def refine_fit(
     while steps < config.max_steps:
       steps += 1
       final_turn = steps == config.max_steps
-      if final_turn and use_tools:
+      if final_turn and use_tools and steps > 1:
         messages.append(
           {
             "role": "user",
@@ -516,20 +568,18 @@ def refine_fit(
 
         reverted = state.restore_best_if_regressed()
         if reverted is not None:
-          revert_note = (
-            f"Reverted active model from {reverted['reverted_from']} "
-            f"(χ²/dof={reverted['reverted_from_chisq']}) to best fitted candidate "
-            f"{reverted['restored_model']} (χ²/dof={reverted['restored_chisq']}) "
-            "because the exploratory fit was dramatically worse."
-          )
+          revert_note = _format_revert_note(reverted)
           note = _append_note(note, revert_note)
           if on_progress:
             on_progress(revert_note)
-          if (
-            not reminded_regression
-            and not final_turn
-            and not _mentions_model(text, str(reverted["restored_model"]))
-          ):
+          same_model = reverted["reverted_from"] == reverted["restored_model"]
+          needs_rewrite = (
+            not text
+            or same_model
+            or not _mentions_model(text, str(reverted["restored_model"]))
+            or bool(check_interpretation_numbers(text, state.last_fit))
+          )
+          if not reminded_regression and not final_turn and needs_rewrite:
             reminded_regression = True
             use_tools = None
             messages.append(
@@ -544,6 +594,8 @@ def refine_fit(
             )
             continue
 
+        if not text:
+          note = _append_note(note, "The LLM returned no final interpretation text.")
         warnings = check_interpretation_numbers(text or None, state.last_fit)
         return RefinementOutcome(
           interpretation=text or None,
@@ -557,36 +609,49 @@ def refine_fit(
       stop_tools = False
       for call in calls:
         tool_name = call["name"]
-        decoded = decode_arguments(call["arguments"])
-        if isinstance(decoded, str):
-          result_text = json.dumps({"error": decoded})
-          consecutive_errors += 1
-        elif tool_name not in TOOL_NAMES:
-          result_text = json.dumps({"error": f"Tool '{tool_name}' is not available."})
-          consecutive_errors += 1
+        if stop_tools:
+          result_text = json.dumps(
+            {"error": note or "Tool execution halted; write final interpretation."}
+          )
         else:
-          args_json = json.dumps(decoded, sort_keys=True, default=str)
-          if tool_name in _MUTATING_TOOLS:
-            sig = f"{state.current_expression}:{tool_name}:{args_json}"
+          decoded = decode_arguments(call["arguments"])
+          if isinstance(decoded, str):
+            result_text = json.dumps({"error": decoded})
+            consecutive_errors += 1
+          elif tool_name not in TOOL_NAMES:
+            result_text = json.dumps({"error": f"Tool '{tool_name}' is not available."})
+            consecutive_errors += 1
           else:
-            sig = f"{tool_name}:{args_json}@rev{mutation_revision}"
-          seen_calls[sig] = seen_calls.get(sig, 0) + 1
-          if seen_calls[sig] >= 3:
-            note = f"Stopped LLM tool loop after repeating {tool_name} 3 times."
-            result_text = json.dumps({"error": note})
+            args_json = json.dumps(decoded, sort_keys=True, default=str)
+            if tool_name in _MUTATING_TOOLS:
+              sig = f"{state.current_expression}:{tool_name}:{args_json}"
+            else:
+              sig = f"{tool_name}:{args_json}@rev{mutation_revision}"
+            seen_calls[sig] = seen_calls.get(sig, 0) + 1
+            if seen_calls[sig] >= 3:
+              note = _append_note(
+                note, f"Stopped LLM tool loop after repeating {tool_name} 3 times."
+              )
+              result_text = json.dumps({"error": note})
+              stop_tools = True
+            else:
+              if on_progress:
+                on_progress(f"LLM refinement step {steps}: {tool_name}({decoded})")
+              try:
+                result_obj = dispatch_tool(state, tool_name, decoded)
+                result_text = json.dumps(result_obj, ensure_ascii=False, default=str)
+                consecutive_errors = 0
+                if tool_name in _MUTATING_TOOLS:
+                  mutation_revision += 1
+              except Exception as exc:
+                result_text = json.dumps({"error": str(exc)[:600]})
+                consecutive_errors += 1
+
+          if consecutive_errors >= 3 and not stop_tools:
+            note = _append_note(
+              note, "Stopped LLM tool loop after 3 consecutive tool errors."
+            )
             stop_tools = True
-          else:
-            if on_progress:
-              on_progress(f"LLM refinement step {steps}: {tool_name}({decoded})")
-            try:
-              result_obj = dispatch_tool(state, tool_name, decoded)
-              result_text = json.dumps(result_obj, ensure_ascii=False, default=str)
-              consecutive_errors = 0
-              if tool_name in _MUTATING_TOOLS:
-                mutation_revision += 1
-            except Exception as exc:
-              result_text = json.dumps({"error": str(exc)[:600]})
-              consecutive_errors += 1
 
         messages.append(
           {
@@ -596,10 +661,6 @@ def refine_fit(
             "content": _clip(result_text),
           }
         )
-        if consecutive_errors >= 3:
-          note = "Stopped LLM tool loop after 3 consecutive tool errors."
-          stop_tools = True
-          break
 
       if stop_tools:
         use_tools = None
@@ -612,12 +673,7 @@ def refine_fit(
 
   reverted = state.restore_best_if_regressed()
   if reverted is not None:
-    note = _append_note(
-      note,
-      f"Reverted active model from {reverted['reverted_from']} "
-      f"(χ²/dof={reverted['reverted_from_chisq']}) to best fitted candidate "
-      f"{reverted['restored_model']} (χ²/dof={reverted['restored_chisq']}).",
-    )
+    note = _append_note(note, _format_revert_note(reverted))
   return RefinementOutcome(note=note, steps=steps, transcript=messages)
 
 

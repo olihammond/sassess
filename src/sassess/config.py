@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from sassess.data import AssessmentError
 
 CONFIG_PATH = Path.home() / ".config" / "sassess" / "config.toml"
 LOCAL_ENDPOINTS = (
@@ -142,22 +145,57 @@ def resolve_llm_config(
     or os.environ.get("SASSESS_MODEL")
     or (str(llm_section["model"]) if llm_section.get("model") else None)
   )
+
+  def _parse_float(raw: Any, label: str, fallback: float) -> float:
+    if raw is None or raw == "":
+      return fallback
+    try:
+      val = float(raw)
+    except (TypeError, ValueError):
+      raise AssessmentError(f"Invalid {label}: {raw!r} (expected a number).") from None
+    if not math.isfinite(val):
+      raise AssessmentError(f"Invalid {label}: {raw!r} (must be finite).")
+    return val
+
+  def _parse_int(raw: Any, label: str, fallback: int) -> int:
+    if raw is None or raw == "":
+      return fallback
+    try:
+      return int(raw)
+    except (TypeError, ValueError):
+      raise AssessmentError(
+        f"Invalid {label}: {raw!r} (expected an integer)."
+      ) from None
+
   resolved_temp = (
     float(temperature)
     if temperature is not None
-    else float(llm_section.get("temperature", 0.0))
+    else _parse_float(llm_section.get("temperature"), "llm.temperature", 0.0)
   )
+  if not math.isfinite(resolved_temp) or resolved_temp < 0:
+    raise AssessmentError(
+      f"Invalid temperature: {resolved_temp!r} (must be a finite number >= 0)."
+    )
   resolved_steps = (
-    int(max_steps) if max_steps is not None else int(llm_section.get("max_steps", 12))
+    int(max_steps)
+    if max_steps is not None
+    else _parse_int(llm_section.get("max_steps"), "llm.max_steps", 12)
   )
+  if resolved_steps < 1:
+    raise AssessmentError(f"Invalid max_steps: {resolved_steps} (must be at least 1).")
   resolved_timeout = (
     float(request_timeout)
     if request_timeout is not None
-    else float(
-      os.environ.get("SASSESS_TIMEOUT")
-      or llm_section.get("request_timeout", DEFAULT_TIMEOUT)
+    else _parse_float(
+      os.environ.get("SASSESS_TIMEOUT") or llm_section.get("request_timeout"),
+      "SASSESS_TIMEOUT / llm.request_timeout",
+      DEFAULT_TIMEOUT,
     )
   )
+  if not math.isfinite(resolved_timeout) or resolved_timeout <= 0:
+    raise AssessmentError(
+      f"Invalid timeout: {resolved_timeout:g} (must be greater than 0)."
+    )
 
   detected_provider: str | None = None
   if resolved_model is None and auto_detect:

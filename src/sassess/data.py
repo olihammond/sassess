@@ -117,6 +117,39 @@ def active_arrays(data: Any) -> dict[str, np.ndarray]:
   return result
 
 
+def clean_invalid_points(data: Any) -> tuple[Any, int]:
+  """Remove points with non-finite or non-positive Q or non-finite intensity."""
+  x = np.asarray(data.x, dtype=float)
+  y = np.asarray(data.y, dtype=float)
+  usable = np.isfinite(x) & (x > 0) & np.isfinite(y)
+  if usable.all():
+    return data, 0
+  arrays: dict[str, Any] = {}
+  for name in _DATA_ARRAYS:
+    values = getattr(data, name, None)
+    if values is None:
+      continue
+    arr = np.asarray(values, dtype=float)
+    arrays[name] = arr[usable] if arr.shape == usable.shape else None
+  cleaned = Data1D(
+    x=arrays["x"], y=arrays["y"], dy=arrays.get("dy"), dx=arrays.get("dx")
+  )
+  for name in ("dxl", "dxw"):
+    if arrays.get(name) is not None:
+      setattr(cleaned, name, arrays[name])
+  for name in ("filename", "title", "_xunit", "_yunit"):
+    if hasattr(data, name):
+      setattr(cleaned, name, getattr(data, name))
+  return cleaned, int(np.sum(~usable))
+
+
+def invalid_points_note(count: int) -> str:
+  return (
+    f"{count} point(s) with non-positive Q or non-finite Q/I were excluded "
+    "during loading."
+  )
+
+
 def drop_points_without_uncertainty(data: Any) -> tuple[Any, list[float]]:
   """Remove points whose dI is zero, negative, or missing when other points have dI.
 
@@ -199,7 +232,7 @@ def deserialize_data(payload: dict[str, Any]) -> Data1D:
   return data
 
 
-def _resolution_type(data: Any) -> str:
+def resolution_type(data: Any) -> str:
   dxl = getattr(data, "dxl", None)
   dxw = getattr(data, "dxw", None)
   if dxl is not None and np.any(np.isfinite(dxl) & (np.asarray(dxl) > 0)):
@@ -229,7 +262,7 @@ def inspect_data(data: Any) -> dict[str, Any]:
       else {"min": None, "max": None}
     ),
     "has_intensity_errors": "di" in arrays,
-    "resolution_type": _resolution_type(data),
+    "resolution_type": resolution_type(data),
   }
 
 
@@ -242,14 +275,14 @@ def configure_fitter_data(
 ) -> None:
   """Attach a Data1D to an IQuana fitter with matching resolution, weighting, and Q range."""
   fitter.set_data(data)
-  fitter.set_resolution("data" if _resolution_type(data) != "none" else "none")
+  fitter.set_resolution("data" if resolution_type(data) != "none" else "none")
   fitter.set_weighting("dI" if "di" in active_arrays(data) else "abs")
   if q_min is not None or q_max is not None:
     fitter.set_q_range(qmin=q_min, qmax=q_max)
 
 
 def load_file(path: Path) -> tuple[Data1D, dict[str, Any]]:
-  """Load a reduced 1D SAS file via sasdata, dropping invalid dI points."""
+  """Load a reduced 1D SAS file via sasdata, dropping invalid Q/I/dI points."""
   if not path.is_file():
     raise FileNotFoundError(f"Data file not found: {path}")
   with _LOADER_LOCK, quiet_science():
@@ -263,8 +296,16 @@ def load_file(path: Path) -> tuple[Data1D, dict[str, Any]]:
     )
   if not getattr(raw, "filename", None):
     raw.filename = path.name
-  cleaned, dropped = drop_points_without_uncertainty(raw)
+  cleaned, n_invalid = clean_invalid_points(raw)
+  cleaned, dropped = drop_points_without_uncertainty(cleaned)
   info = inspect_data(cleaned)
+  if info["points_active"] < 5:
+    raise AssessmentError(
+      f"{path.name} has only {info['points_active']} valid data point(s) "
+      "(at least 5 are required)."
+    )
+  if n_invalid:
+    info["excluded_invalid_points"] = n_invalid
   if dropped:
     info["excluded_points_without_dI"] = dropped
   meta = {
@@ -284,8 +325,11 @@ def load_example(name: str) -> tuple[Data1D, dict[str, Any]]:
     raise AssessmentError(
       f"Example '{name}' is not 1D scattering data ({type(raw).__name__})."
     )
-  cleaned, dropped = drop_points_without_uncertainty(raw)
+  cleaned, n_invalid = clean_invalid_points(raw)
+  cleaned, dropped = drop_points_without_uncertainty(cleaned)
   info = inspect_data(cleaned)
+  if n_invalid:
+    info["excluded_invalid_points"] = n_invalid
   if dropped:
     info["excluded_points_without_dI"] = dropped
   meta = {

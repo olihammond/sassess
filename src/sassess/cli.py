@@ -17,6 +17,13 @@ from sassess.data import AssessmentError
 from sassess.fitting import AnalysisState, default_workers
 from sassess.llm import RefinementOutcome, interpret_series, refine_fit
 from sassess.notebook import safe_stem
+from sassess.ranking import (
+  merge_fixed_parameters,
+  parse_init_parameters,
+  parse_parameter_bounds,
+  split_models,
+  validate_parameter_constraints,
+)
 from sassess.report import (
   write_batch_summary,
   write_series_report,
@@ -278,43 +285,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.error("Use either data files or --example, not both.")
   if args.series and len(args.files) < 2:
     parser.error("--series requires at least two data files.")
+  if args.per_file_parameters and not args.series:
+    parser.error("--per-file can only be used with --series.")
   if args.models and args.extra_models:
     parser.error("Use either --models or --extra-models, not both.")
+  if args.top < 1:
+    parser.error("--top must be at least 1.")
+  if args.q_min is not None and args.q_min <= 0:
+    parser.error("--q-min must be greater than 0.")
+  if args.q_max is not None and args.q_max <= 0:
+    parser.error("--q-max must be greater than 0.")
+  if args.q_min is not None and args.q_max is not None and args.q_min >= args.q_max:
+    parser.error("--q-min must be strictly less than --q-max.")
 
-  workers = (
-    max(1, int(args.workers))
-    if args.workers is not None
-    else int(
-      resolve_default_option(
+  try:
+    raw_workers = (
+      args.workers
+      if args.workers is not None
+      else resolve_default_option(
         "workers", None, env_var="SASSESS_WORKERS", default=default_workers()
       )
     )
-  )
-  html_figures = resolve_default_option(
-    "html_figures", args.html_figures, env_var="SASSESS_HTML_FIGURES", default="image"
-  )
-
-  llm_config = resolve_llm_config(
-    model=args.model,
-    base_url=args.base_url,
-    api_key=args.api_key,
-    temperature=args.temperature,
-    max_steps=args.max_steps,
-    request_timeout=args.timeout,
-    no_llm=args.no_llm,
-  )
-  if llm_config.detected_provider:
-    emit(
-      f"Detected {llm_config.detected_provider} at {llm_config.base_url} "
-      f"(model: {llm_config.model})"
-    )
-  elif not args.no_llm and not llm_config.model:
-    emit(
-      "No local LLM server detected (LM Studio / Ollama); running deterministic "
-      "assessment only. Pass --model or start LM Studio to enable LLM refinement."
+    try:
+      workers = max(1, int(raw_workers))
+    except (TypeError, ValueError):
+      raise AssessmentError(
+        f"Invalid workers value: {raw_workers!r} (expected a positive integer)."
+      ) from None
+    html_figures = resolve_default_option(
+      "html_figures", args.html_figures, env_var="SASSESS_HTML_FIGURES", default="image"
     )
 
-  try:
+    llm_config = resolve_llm_config(
+      model=args.model,
+      base_url=args.base_url,
+      api_key=args.api_key,
+      temperature=args.temperature,
+      max_steps=args.max_steps,
+      request_timeout=args.timeout,
+      no_llm=args.no_llm,
+    )
+    if llm_config.detected_provider:
+      emit(
+        f"Detected {llm_config.detected_provider} at {llm_config.base_url} "
+        f"(model: {llm_config.model})"
+      )
+    elif not args.no_llm and not llm_config.model:
+      emit(
+        "No local LLM server detected (LM Studio / Ollama); running deterministic "
+        "assessment only. Pass --model or start LM Studio to enable LLM refinement."
+      )
+
     # 1. Joint series fit
     if args.series:
       out_dir = args.out or (Path("sassess-out") / "series")
@@ -386,10 +407,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         webbrowser.open(files["report_html"].resolve().as_uri())
       return 0
 
-    # 3. Native batch mode (2+ independent files)
+    # 3. Native batch mode (2+ independent files): validate shared CLI constraints upfront
+    fixed = merge_fixed_parameters(
+      args.fixed_parameters, sld=args.sld, sld_solvent=args.sld_solvent
+    )
+    init = parse_init_parameters(args.init_parameters)
+    bounds = parse_parameter_bounds(args.parameter_bounds)
+    validate_parameter_constraints(fixed, init, bounds)
+    split_models(args.models)
+    split_models(args.extra_models)
+
     out_dir = args.out or (Path("sassess-out") / "batch")
     emit(f"Running batch assessment on {len(args.files)} files (workers={workers})…")
     rows: list[dict[str, Any]] = []
+    used_stems: set[str] = set()
     pool: concurrent.futures.ProcessPoolExecutor | None = (
       concurrent.futures.ProcessPoolExecutor(max_workers=workers)
       if workers > 1
@@ -397,7 +428,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
       for idx, path in enumerate(args.files, start=1):
-        stem = safe_stem(path.stem)
+        base_stem = safe_stem(path.stem)
+        stem = base_stem
+        suffix = 2
+        while stem in used_stems:
+          stem = f"{base_stem}_{suffix}"
+          suffix += 1
+        used_stems.add(stem)
         sub_dir = out_dir / stem
         emit(f"\n[{idx}/{len(args.files)}] {path.name}")
         try:
@@ -434,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
               "verdict": verdict or "",
               "key_parameters": _key_params_string(state),
               "status": "ok",
+              "error": "",
               "report": f"{stem}/report.html",
             }
           )
@@ -456,7 +494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     emit(f"CSV summary    → {summary_files['summary_csv']}")
     if args.open:
       webbrowser.open(summary_files["index_html"].resolve().as_uri())
-    return 0
+    return 0 if any(r.get("status") == "ok" for r in rows) else 1
 
   except (AssessmentError, FileNotFoundError) as exc:
     print(f"Error: {exc}", file=sys.stderr)

@@ -13,6 +13,7 @@ import pytest
 
 from sassess.cli import main
 from sassess.config import LLMConfig, detect_local_llm, resolve_llm_config
+from sassess.data import AssessmentError
 from sassess.fitting import AnalysisState
 from sassess.llm import (
   check_interpretation_numbers,
@@ -20,6 +21,7 @@ from sassess.llm import (
   refine_fit,
   strip_thinking,
 )
+from sassess.report import _prose_to_html, write_single_report
 
 
 def _mock_transport(handler: Any) -> httpx.MockTransport:
@@ -487,9 +489,108 @@ def test_llm_regression_guard_reverts_exploded_exploratory_fit(
   # Case C: an acceptable/good active fit is never overridden by the regression guard
   assert state_b.last_fit is not None
   state_b.current_expression = "ellipsoid"
-  state_b.last_fit["verdict"] = "acceptable"
-  state_b.last_fit["reduced_chisq"] = 4.0
+  state_b.last_fit["diagnostics"]["verdict"] = "acceptable"
+  state_b.last_fit["statistics"]["reduced_chisq"] = 4.0
+  state_b.unfitted_changes = False
   assert state_b.restore_best_if_regressed() is None
+
+
+def test_llm_multi_tool_pairing_config_validation_and_report_markdown(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  # Config numeric validation
+  with pytest.raises(AssessmentError):
+    resolve_llm_config(model="m", temperature=-0.1, auto_detect=False)
+  with pytest.raises(AssessmentError):
+    resolve_llm_config(model="m", max_steps=0, auto_detect=False)
+  with pytest.raises(AssessmentError):
+    resolve_llm_config(model="m", request_timeout=0.0, auto_detect=False)
+
+  # When circuit breaker triggers on the 1st of 2 tool calls in one turn,
+  # EVERY tool_call_id must still receive a matching role="tool" message.
+  state = AnalysisState.from_example("sphere")
+  state.run_guided(models="sphere", workers=1)
+  multi_turns = [
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "id": "e1",
+          "type": "function",
+          "function": {
+            "name": "set_parameter",
+            "arguments": '{"name":"bad1","value":1}',
+          },
+        },
+        {
+          "id": "e2",
+          "type": "function",
+          "function": {
+            "name": "set_parameter",
+            "arguments": '{"name":"bad2","value":1}',
+          },
+        },
+        {
+          "id": "e3",
+          "type": "function",
+          "function": {
+            "name": "set_parameter",
+            "arguments": '{"name":"bad3","value":1}',
+          },
+        },
+        {
+          "id": "e4",
+          "type": "function",
+          "function": {"name": "get_status", "arguments": "{}"},
+        },
+      ],
+    },
+    {"role": "assistant", "content": "Stopped cleanly after tool errors."},
+  ]
+  seen_requests: list[list[dict[str, Any]]] = []
+
+  def pairing_handler(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    seen_requests.append(body["messages"])
+    return httpx.Response(200, json={"choices": [{"message": multi_turns.pop(0)}]})
+
+  out = refine_fit(
+    state,
+    LLMConfig(model="mock-llm", base_url="http://mock/v1", max_steps=4),
+    transport=_mock_transport(pairing_handler),
+  )
+  assert out.interpretation == "Stopped cleanly after tool errors."
+  second_req_tool_ids = [
+    m["tool_call_id"] for m in seen_requests[1] if m.get("role") == "tool"
+  ]
+  assert second_req_tool_ids == ["e1", "e2", "e3", "e4"]
+
+  # Rich Markdown rendering in _prose_to_html (headings, ordered lists, tables, code-protected italics)
+  rendered = _prose_to_html(
+    "### Key Findings\n\n"
+    "Use `radius*2` for *diameter* and **bold**.\n\n"
+    "1. First item\n2. Second item\n\n"
+    "| Model | Chi2 |\n|---|---:|\n| `sphere` | 1.1 |\n"
+  )
+  assert "<h5>Key Findings</h5>" in rendered
+  assert "<code>radius*2</code>" in rendered
+  assert "<em>diameter</em>" in rendered
+  assert "<strong>bold</strong>" in rendered
+  assert "<ol>\n<li>First item</li>" in rendered
+  assert "<table><thead><tr><th>Model</th><th>Chi2</th></tr></thead>" in rendered
+
+  # procedure_notes surface in both HTML and Markdown reports
+  state.candidates[0]["procedure_notes"] = [
+    "Pre-fitted without polydispersity before restoring width."
+  ]
+  files = write_single_report(state, tmp_path / "proc_rpt", refinement=out)
+  assert "Pre-fitted without polydispersity" in files["report_html"].read_text(
+    encoding="utf-8"
+  )
+  assert "Pre-fitted without polydispersity" in files["report_md"].read_text(
+    encoding="utf-8"
+  )
 
 
 def _write_csv(path: Path, seed: int) -> Path:
@@ -546,23 +647,31 @@ def test_cli_single_and_batch_reports(
   assert (single_out / "analysis.json").is_file()
   assert not (single_out / "transcript.json").exists()
 
-  # Reject --models and --extra-models together
-  with pytest.raises(SystemExit):
-    main(
-      [
-        "--example",
-        "sphere",
-        "--no-llm",
-        "--models",
-        "sphere",
-        "--extra-models",
-        "cylinder",
-      ]
-    )
+  # Reject invalid flag combinations early
+  for bad_argv in [
+    [
+      "--example",
+      "sphere",
+      "--no-llm",
+      "--models",
+      "sphere",
+      "--extra-models",
+      "cylinder",
+    ],
+    ["--example", "sphere", "--no-llm", "--per-file", "sld=1/2"],
+    ["--example", "sphere", "--no-llm", "--top", "0"],
+    ["--example", "sphere", "--no-llm", "--q-min", "0.2", "--q-max", "0.1"],
+  ]:
+    with pytest.raises(SystemExit):
+      main(bad_argv)
 
-  # Native batch run on 2 files -> index.html + summary.csv
-  f1 = _write_csv(tmp_path / "sample_A.csv", seed=1)
-  f2 = _write_csv(tmp_path / "sample_B.csv", seed=2)
+  # Native batch run with duplicate basenames -> deduplicated subdirs + error column in CSV
+  d1 = tmp_path / "dir1"
+  d2 = tmp_path / "dir2"
+  d1.mkdir()
+  d2.mkdir()
+  f1 = _write_csv(d1 / "sample.csv", seed=1)
+  f2 = _write_csv(d2 / "sample.csv", seed=2)
   batch_out = tmp_path / "batch"
   rc = main(
     [
@@ -583,9 +692,24 @@ def test_cli_single_and_batch_reports(
   csv_path = batch_out / "summary.csv"
   assert csv_path.is_file()
   with csv_path.open(encoding="utf-8") as fh:
-    rows = list(csv.DictReader(fh))
+    reader = csv.DictReader(fh)
+    assert reader.fieldnames is not None and "error" in reader.fieldnames
+    rows = list(reader)
   assert len(rows) == 2
-  assert {r["sample"] for r in rows} == {"sample_A.csv", "sample_B.csv"}
+  assert {r["report"] for r in rows} == {"sample/report.html", "sample_2/report.html"}
   assert all(r["status"] == "ok" for r in rows)
-  assert (batch_out / "sample_A" / "report.html").is_file()
-  assert (batch_out / "sample_B" / "report.html").is_file()
+  assert (batch_out / "sample" / "report.html").is_file()
+  assert (batch_out / "sample_2" / "report.html").is_file()
+
+  # Batch where all files fail returns exit code 1 and records errors in summary.csv
+  bad1 = tmp_path / "missing1.csv"
+  bad2 = tmp_path / "missing2.csv"
+  fail_out = tmp_path / "batch_fail"
+  rc_fail = main(
+    [str(bad1), str(bad2), "--no-llm", "--workers", "1", "--quiet", "-o", str(fail_out)]
+  )
+  assert rc_fail == 1
+  with (fail_out / "summary.csv").open(encoding="utf-8") as fh:
+    fail_rows = list(csv.DictReader(fh))
+  assert len(fail_rows) == 2
+  assert all(r["status"] == "error" and r["error"] for r in fail_rows)

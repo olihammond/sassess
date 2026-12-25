@@ -48,10 +48,22 @@ def _literal(value: Any) -> str:
 
 
 def _bound(value: Any) -> str:
+  if value is None:
+    return "None"
   if isinstance(value, str) or math.isinf(float(value)):
     return _literal(value)
   text = f"{float(value):.10g}"
   return text if any(mark in text for mark in ".e") else text + ".0"
+
+
+def _as_float_array(values: Any) -> np.ndarray:
+  return np.asarray([np.nan if v is None else float(v) for v in values], dtype=float)
+
+
+def _csv_cell(value: Any) -> str:
+  if value is None:
+    return "nan"
+  return repr(float(value))
 
 
 def data_csv(analysis: dict[str, Any]) -> str:
@@ -64,14 +76,39 @@ def data_csv(analysis: dict[str, Any]) -> str:
     columns.append(dy)
     header.append("dI")
     dx = arrays.get("dx")
-    if dx is not None and np.any(np.asarray(dx, dtype=float) > 0):
-      columns.append(dx)
-      header.append("dQ")
+    if dx is not None:
+      dx_arr = _as_float_array(dx)
+      if np.any(np.isfinite(dx_arr) & (dx_arr > 0)):
+        columns.append(dx)
+        header.append("dQ")
   rows = [
-    ",".join(repr(float(column[index])) for column in columns)
+    ",".join(_csv_cell(column[index]) for column in columns)
     for index in range(len(columns[0]))
   ]
   return ",".join(header) + "\n" + "\n".join(rows) + "\n"
+
+
+def _slit_lines(analysis: dict[str, Any]) -> list[str]:
+  arrays = (analysis.get("data") or {}).get("arrays") or {}
+  lines: list[str] = []
+  for key in ("dxl", "dxw"):
+    raw = arrays.get(key)
+    if raw is None:
+      continue
+    arr = _as_float_array(raw)
+    finite = arr[np.isfinite(arr)]
+    if not (finite.size and np.any(finite > 0)):
+      continue
+    if finite.size == arr.size and np.allclose(finite, finite[0]):
+      lines.append(
+        f"fitter.data.{key} = np.full(len(fitter.data.x), {_literal(float(finite[0]))})"
+      )
+    else:
+      vals = ", ".join(
+        _literal(float(v)) if math.isfinite(v) else "np.nan" for v in arr
+      )
+      lines.append(f"fitter.data.{key} = np.asarray([{vals}], dtype=float)")
+  return lines
 
 
 def _resolution_call(resolution: dict[str, Any]) -> str:
@@ -89,11 +126,17 @@ def _resolution_call(resolution: dict[str, Any]) -> str:
 
 
 def _setup_lines(analysis: dict[str, Any], csv_name: str) -> list[str]:
-  lines = [
-    "from iquana import IQuana",
+  slit = _slit_lines(analysis)
+  lines = (
+    ["import numpy as np", "from iquana import IQuana"]
+    if slit
+    else ["from iquana import IQuana"]
+  )
+  lines += [
     "",
     "fitter = IQuana()",
     f"fitter.load_data({csv_name!r})   # Q (1/Å), I, dI: exactly the points sassess fitted",
+    *slit,
     _resolution_call(analysis.get("resolution") or {}),
   ]
   weighting = (analysis.get("weighting") or {}).get("mode") or "dI"
@@ -139,9 +182,14 @@ def _model_lines(analysis: dict[str, Any]) -> tuple[list[str], int]:
     pad = " " * (width - len(name))
     if row.get("vary"):
       free += 1
+      bounds_parts = []
+      if row.get("min") is not None:
+        bounds_parts.append(f"min={_bound(row['min'])}")
+      if row.get("max") is not None:
+        bounds_parts.append(f"max={_bound(row['max'])}")
+      bounds_str = (", " + ", ".join(bounds_parts)) if bounds_parts else ""
       lines.append(
-        f"fitter.set_param({name!r},{pad}value={_literal(row['value'])}, "
-        f"min={_bound(row['min'])}, max={_bound(row['max'])}, vary=True)"
+        f"fitter.set_param({name!r},{pad}value={_literal(row['value'])}{bounds_str}, vary=True)"
       )
     else:
       lines.append(
@@ -231,7 +279,8 @@ def build_notebook(
     "sel = np.isfinite(model_I)",
     f"chi2 = np.sum(((d.y[sel] - model_I[sel]) / {weights}) ** 2)",
     f"n_free = {free}",
-    "print(f'χ²/dof = {chi2 / (sel.sum() - n_free):.6g} over {sel.sum()} points'"
+    "dof = max(int(sel.sum()) - n_free, 1)",
+    "print(f'χ²/dof = {chi2 / dof:.6g} over {sel.sum()} points'"
     + (f" + '   (sassess: {reduced_chisq:.6g})'" if reduced_chisq is not None else "")
     + ")",
     "fitter.plot_model(show_residuals=True, log_scale=True)",
