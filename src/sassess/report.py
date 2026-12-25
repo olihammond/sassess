@@ -66,7 +66,8 @@ tr.best { background: #f0f7ff; font-weight: 600; }
 .box { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 0.9rem 1.1rem; margin: 0.75rem 0; }
 .warn-box { background: #fff8c5; border: 1px solid #d4a72c; border-radius: 8px; padding: 0.75rem 1rem; margin: 0.75rem 0; }
 code { background: var(--card); padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.88em; }
-ul { padding-left: 1.3rem; }
+ul, ol { padding-left: 1.3rem; }
+.box h3, .box h4, .box h5 { margin: 0.75rem 0 0.35rem; font-size: 1rem; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 """.strip()
@@ -90,34 +91,130 @@ def _badge(verdict: str | None) -> str:
   return f'<span class="badge {cls}">{_esc(verdict or "—")}</span>'
 
 
+_ORDERED_LIST_ITEM = re.compile(r"^\d+\.\s+(.*)$")
+_HEADING_LINE = re.compile(r"^(#{1,4})\s+(.*)$")
+_TABLE_SEP_LINE = re.compile(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$")
+
+
+def _inline_markdown_to_html(text: str) -> str:
+  """Escape HTML and format inline code, bold, and italic spans safely."""
+  escaped = _esc(text)
+  code_spans: list[str] = []
+
+  def _stash_code(match: re.Match[str]) -> str:
+    idx = len(code_spans)
+    code_spans.append(f"<code>{match.group(1)}</code>")
+    return f"\x00CODE{idx}\x00"
+
+  escaped = re.sub(r"`([^`]+)`", _stash_code, escaped)
+  escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+  escaped = re.sub(r"(?<!\*)\*([^\s*](?:.*?[^\s*])?)\*(?!\*)", r"<em>\1</em>", escaped)
+  for idx, span in enumerate(code_spans):
+    escaped = escaped.replace(f"\x00CODE{idx}\x00", span)
+  return escaped
+
+
+def _split_table_row(line: str) -> list[str]:
+  stripped = line.strip()
+  if stripped.startswith("|"):
+    stripped = stripped[1:]
+  if stripped.endswith("|"):
+    stripped = stripped[:-1]
+  return [cell.strip() for cell in stripped.split("|")]
+
+
 def _prose_to_html(text: str) -> str:
-  """Minimal safe Markdown-ish paragraph/bullet rendering for LLM prose."""
+  """Safe Markdown rendering for LLM prose (headings, lists, tables, inline code/bold/italic)."""
   lines = text.strip().splitlines()
   parts: list[str] = []
-  in_list = False
-  for line in lines:
-    stripped = line.strip()
+  list_tag: str | None = None
+
+  def _close_list() -> None:
+    nonlocal list_tag
+    if list_tag is not None:
+      parts.append(f"</{list_tag}>")
+      list_tag = None
+
+  idx = 0
+  while idx < len(lines):
+    stripped = lines[idx].strip()
     if not stripped:
-      if in_list:
-        parts.append("</ul>")
-        in_list = False
+      _close_list()
+      idx += 1
       continue
-    escaped = _esc(stripped)
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
-    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+
+    if (
+      "|" in stripped
+      and idx + 1 < len(lines)
+      and _TABLE_SEP_LINE.match(lines[idx + 1].strip())
+    ):
+      _close_list()
+      headers = _split_table_row(stripped)
+      idx += 2
+      body_rows: list[list[str]] = []
+      while idx < len(lines) and "|" in lines[idx].strip() and lines[idx].strip():
+        body_rows.append(_split_table_row(lines[idx]))
+        idx += 1
+      head_html = "".join(
+        f"<th>{_inline_markdown_to_html(cell)}</th>" for cell in headers
+      )
+      rows_html = []
+      for row in body_rows:
+        cells = row[: len(headers)] + [""] * max(0, len(headers) - len(row))
+        rows_html.append(
+          "<tr>"
+          + "".join(f"<td>{_inline_markdown_to_html(cell)}</td>" for cell in cells)
+          + "</tr>"
+        )
+      parts.append(
+        f"<table><thead><tr>{head_html}</tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody></table>"
+      )
+      continue
+
+    heading = _HEADING_LINE.match(stripped)
+    if heading:
+      _close_list()
+      level = min(len(heading.group(1)) + 2, 5)
+      parts.append(f"<h{level}>{_inline_markdown_to_html(heading.group(2))}</h{level}>")
+      idx += 1
+      continue
+
     if stripped.startswith(("- ", "* ")):
-      if not in_list:
+      if list_tag != "ul":
+        _close_list()
         parts.append("<ul>")
-        in_list = True
-      parts.append(f"<li>{escaped[2:]}</li>")
-    else:
-      if in_list:
-        parts.append("</ul>")
-        in_list = False
-      parts.append(f"<p>{escaped}</p>")
-  if in_list:
-    parts.append("</ul>")
+        list_tag = "ul"
+      parts.append(f"<li>{_inline_markdown_to_html(stripped[2:].strip())}</li>")
+      idx += 1
+      continue
+
+    ordered = _ORDERED_LIST_ITEM.match(stripped)
+    if ordered:
+      if list_tag != "ol":
+        _close_list()
+        parts.append("<ol>")
+        list_tag = "ol"
+      parts.append(f"<li>{_inline_markdown_to_html(ordered.group(1).strip())}</li>")
+      idx += 1
+      continue
+
+    _close_list()
+    parts.append(f"<p>{_inline_markdown_to_html(stripped)}</p>")
+    idx += 1
+
+  _close_list()
   return "\n".join(parts)
+
+
+def _active_procedure_notes(state: AnalysisState) -> list[str]:
+  if not state.current_expression:
+    return []
+  active = next(
+    (c for c in state.candidates if c.get("model") == state.current_expression),
+    None,
+  )
+  return list((active or {}).get("procedure_notes") or [])
 
 
 def write_single_report(
@@ -333,10 +430,12 @@ def _render_single_html(
       f"<tbody>{''.join(rows)}</tbody></table>"
     )
 
-  # Diagnostics / issues
-  issues = diag.get("issues") or []
-  if issues:
-    items = "".join(f"<li>{_esc(i)}</li>" for i in issues)
+  # Diagnostics / issues & fitting procedure notes
+  issues = list(diag.get("issues") or [])
+  proc_notes = _active_procedure_notes(state)
+  caveats = list(dict.fromkeys([*issues, *proc_notes]))
+  if caveats:
+    items = "".join(f"<li>{_esc(i)}</li>" for i in caveats)
     sections.append(f"<h2>Diagnostics &amp; Caveats</h2><ul>{items}</ul>")
 
   # LLM interpretation (right before Models Compared)
@@ -431,15 +530,36 @@ def _render_single_markdown(
       ]
     )
     for name, entry in fitted.items():
+      flag = " (undetermined)" if entry.get("undetermined") else ""
       lines.append(
-        f"| `{name}` | {_fmt(entry.get('value'))} | ± {_fmt(entry.get('stderr'))} |"
+        f"| `{name}` | {_fmt(entry.get('value'))} | ± {_fmt(entry.get('stderr'))}{flag} |"
       )
     lines.append("")
 
-  if diag.get("issues"):
+  pd_table = fit.get("polydispersity") or {}
+  if pd_table:
+    lines.extend(
+      [
+        "### Polydispersity",
+        "",
+        "| Parameter | Relative Width | Distribution | State |",
+        "|---|---:|---|---|",
+      ]
+    )
+    for name, entry in pd_table.items():
+      state_label = "fitted" if entry.get("vary") else "fixed"
+      lines.append(
+        f"| `{name}` | {_fmt(entry.get('width'))} | {entry.get('distribution') or '—'} | {state_label} |"
+      )
+    lines.append("")
+
+  caveats = list(
+    dict.fromkeys([*(diag.get("issues") or []), *_active_procedure_notes(state)])
+  )
+  if caveats:
     lines.append("## Diagnostics & Caveats")
     lines.append("")
-    for issue in diag["issues"]:
+    for issue in caveats:
       lines.append(f"- {issue}")
     lines.append("")
 
@@ -450,13 +570,17 @@ def _render_single_markdown(
         "> **Number check warning:** " + "; ".join(refinement.number_warnings)
       )
       lines.append("")
+  if refinement and refinement.note:
+    lines.append(f"> **Note:** {refinement.note}")
+    lines.append("")
 
   if state.candidates:
+    score_col = "Rescaled BIC" if state.rescaled_bic else "BIC"
     lines.extend(
       [
         "## Models Compared",
         "",
-        "| Rank | Model | χ²/dof | BIC | Verdict |",
+        f"| Rank | Model | χ²/dof | {score_col} | Verdict |",
         "|---:|---|---:|---:|---|",
       ]
     )
@@ -466,9 +590,18 @@ def _render_single_markdown(
           f"| {cand.get('rank')} | `{cand.get('model')}` | — | — | {cand['error']} |"
         )
       else:
+        score = cand.get("rescaled_bic") if state.rescaled_bic else cand.get("bic")
+        close = " (close)" if cand.get("close_to_best") else ""
         lines.append(
-          f"| {cand.get('rank')} | `{cand.get('model')}` | {_fmt(cand.get('reduced_chisq'))} | {_fmt(cand.get('bic'))} | {cand.get('verdict')} |"
+          f"| {cand.get('rank')} | `{cand.get('model')}`{close} | {_fmt(cand.get('reduced_chisq'))} | {_fmt(score)} | {cand.get('verdict')} |"
         )
+    lines.append("")
+
+  if state.notes:
+    lines.append("## Notes")
+    lines.append("")
+    for note_item in state.notes[:10]:
+      lines.append(f"- {note_item}")
     lines.append("")
   return "\n".join(lines)
 
@@ -492,6 +625,14 @@ def write_series_report(
   json_path = out_dir / "series.json"
   json_path.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
   files["series_json"] = json_path
+
+  if refinement and refinement.transcript:
+    transcript_path = out_dir / "transcript.json"
+    transcript_path.write_text(
+      json.dumps(refinement.transcript, indent=2, ensure_ascii=False, default=str),
+      encoding="utf-8",
+    )
+    files["transcript"] = transcript_path
 
   cached_png: bytes | None = None
   fig_html = ""
@@ -558,7 +699,10 @@ def write_series_report(
   if refinement and refinement.interpretation:
     sections.append("<h2>Interpretation</h2>")
     sections.append(f"<div class=box>{_prose_to_html(refinement.interpretation)}</div>")
+  if refinement and refinement.note:
+    sections.append(f"<div class=warn-box>{_esc(refinement.note)}</div>")
 
+  score_col = "Rescaled BIC" if series.rescaled_bic else "BIC"
   cand_rows = []
   for cand in series.candidates:
     is_best = cand.get("model") == series.best_model
@@ -569,20 +713,27 @@ def write_series_report(
         f"<td colspan=3>{_esc(cand['error'])}</td></tr>"
       )
     else:
+      score = cand.get("rescaled_bic") if series.rescaled_bic else cand.get("bic")
+      close = " · close" if cand.get("close_to_best") else ""
       cand_rows.append(
-        f"<tr{cls}><td>{cand.get('rank')}</td><td><code>{_esc(cand.get('model'))}</code></td>"
+        f"<tr{cls}><td>{cand.get('rank')}</td><td><code>{_esc(cand.get('model'))}</code>{close}</td>"
         f"<td>{_esc(_fmt(cand.get('reduced_chisq')))}</td>"
-        f"<td>{_esc(_fmt(cand.get('bic')))}</td><td>{_badge(cand.get('verdict'))}</td></tr>"
+        f"<td>{_esc(_fmt(score))}</td><td>{_badge(cand.get('verdict'))}</td></tr>"
       )
   sections.append(
     "<h2>Models Compared</h2>"
-    "<table><thead><tr><th>#</th><th>Model</th><th>Joint χ²/dof</th><th>BIC</th><th>Verdict</th></tr></thead>"
+    f"<table><thead><tr><th>#</th><th>Model</th><th>Joint χ²/dof</th><th>{score_col}</th><th>Verdict</th></tr></thead>"
     f"<tbody>{''.join(cand_rows)}</tbody></table>"
   )
+
+  if series.notes:
+    items = "".join(f"<li>{_esc(n)}</li>" for n in series.notes[:10])
+    sections.append(f"<h2>Notes</h2><ul>{items}</ul>")
 
   html_path = out_dir / "report.html"
   html_path.write_text(
     "<!doctype html><html lang=en><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
     "<title>sassess series report</title>"
     f"<style>{_CSS}</style></head><body>{''.join(sections)}</body></html>",
     encoding="utf-8",
@@ -592,12 +743,79 @@ def write_series_report(
   md_lines = [
     f"# sassess series report ({len(series.files)} curves)",
     "",
+    f"- **Reference curve:** `{series.reference_label}`",
     f"- **Best joint model:** `{series.best_model or 'none'}`",
     f"- **Joint χ²/dof:** {_fmt(winner.get('reduced_chisq'))} ({winner.get('verdict', '—')})",
-    "",
   ]
+  if llm_model:
+    md_lines.append(f"- **LLM interpretation:** `{llm_model}`")
+  if sample.strip():
+    md_lines.append(f"- **Sample context:** {sample.strip()}")
+  md_lines.append("")
+
+  if shared:
+    md_lines.extend(
+      [
+        "## Shared Parameters",
+        "",
+        "| Parameter | Value | Uncertainty |",
+        "|---|---:|---:|",
+      ]
+    )
+    for k, v in shared.items():
+      md_lines.append(f"| `{k}` | {_fmt(v.get('value'))} | ± {_fmt(v.get('stderr'))} |")
+    md_lines.append("")
+
+  if ds_rows:
+    md_lines.extend(
+      [
+        "## Per-Curve Summary",
+        "",
+        "| Curve | Points | χ²/dof | Scale | Background |",
+        "|---|---:|---:|---:|---:|",
+      ]
+    )
+    for r in ds_rows:
+      md_lines.append(
+        f"| {r['label']} | {r['points']} | {_fmt(r.get('reduced_chisq'))} | "
+        f"{_fmt(r.get('scale'))} | {_fmt(r.get('background'))} |"
+      )
+    md_lines.append("")
+
   if refinement and refinement.interpretation:
     md_lines.extend(["## Interpretation", "", refinement.interpretation.strip(), ""])
+  if refinement and refinement.note:
+    md_lines.extend([f"> **Note:** {refinement.note}", ""])
+
+  if series.candidates:
+    md_lines.extend(
+      [
+        "## Models Compared",
+        "",
+        f"| Rank | Model | Joint χ²/dof | {score_col} | Verdict |",
+        "|---:|---|---:|---:|---|",
+      ]
+    )
+    for cand in series.candidates:
+      if "error" in cand:
+        md_lines.append(
+          f"| {cand.get('rank')} | `{cand.get('model')}` | — | — | {cand['error']} |"
+        )
+      else:
+        score = cand.get("rescaled_bic") if series.rescaled_bic else cand.get("bic")
+        close = " (close)" if cand.get("close_to_best") else ""
+        md_lines.append(
+          f"| {cand.get('rank')} | `{cand.get('model')}`{close} | {_fmt(cand.get('reduced_chisq'))} | {_fmt(score)} | {cand.get('verdict')} |"
+        )
+    md_lines.append("")
+
+  if series.notes:
+    md_lines.append("## Notes")
+    md_lines.append("")
+    for note_item in series.notes[:10]:
+      md_lines.append(f"- {note_item}")
+    md_lines.append("")
+
   md_path = out_dir / "report.md"
   md_path.write_text("\n".join(md_lines), encoding="utf-8")
   files["report_md"] = md_path
@@ -619,6 +837,7 @@ def write_batch_summary(
     "verdict",
     "key_parameters",
     "status",
+    "error",
     "report",
   ]
   with csv_path.open("w", newline="", encoding="utf-8") as fh:
@@ -651,6 +870,7 @@ def write_batch_summary(
   index_path = out_dir / "index.html"
   index_path.write_text(
     "<!doctype html><html lang=en><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
     "<title>sassess Batch Summary</title>"
     f"<style>{_CSS}</style></head><body>"
     f"<h1>sassess Batch Summary ({len(rows)} samples)</h1>"

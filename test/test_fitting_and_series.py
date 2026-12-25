@@ -9,7 +9,8 @@ import pytest
 from iquana import IQuana
 from sasdata.dataloader.data_info import Data1D
 
-from sassess.fitting import AnalysisState, model_info
+from sassess.data import AssessmentError
+from sassess.fitting import AnalysisState, _build_fitter, model_info
 from sassess.series import parse_per_file, run_series_analysis
 
 
@@ -230,3 +231,87 @@ def test_series_joint_contrast_variation(
   assert winner["verdict"] in ("good", "acceptable")
   assert 40.0 < winner["shared"]["radius"]["value"] < 50.0
   assert len(series.best_curves) == 3
+
+  # Fixed background should be respected instead of overwritten with vary=True
+  fixed_series = run_series_analysis(
+    files[:2],
+    models="sphere",
+    fixed_parameters="sld=1.2,background=0.02",
+    per_file_parameters="sld_solvent=6.36/2.5",
+    workers=1,
+  )
+  ds = fixed_series.to_dict()["best_fit"]["datasets"]
+  assert all(abs(row["background"] - 0.02) < 1e-9 for row in ds)
+
+  with pytest.raises(AssessmentError):
+    parse_per_file("sld_solvent=6.36/nan", 2)
+
+
+def test_state_validation_notes_slit_and_unfitted_regression_guard(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv("SASSESS_GUESS", "off")
+  # CSV with one invalid Q=0 row and one zero-dI row should surface both notes
+  src = _write_contrast_sphere_csv(
+    tmp_path / "dirty.csv",
+    radius=50.0,
+    sld_particle=1.0,
+    sld_solvent=6.0,
+    seed=23,
+  )
+  lines = src.read_text(encoding="utf-8").splitlines()
+  lines.insert(1, "-0.01,10.0,0.5")
+  lines[3] = lines[3].rsplit(",", 1)[0] + ",0.0"
+  src.write_text("\n".join(lines), encoding="utf-8")
+
+  state = AnalysisState.from_file(src)
+  joined_notes = " ".join(state.notes)
+  assert "non-positive Q" in joined_notes
+  assert "zero or missing intensity uncertainty" in joined_notes
+
+  state.run_guided(models="sphere", sld=1.0, sld_solvent=6.0, workers=1)
+  assert state.current_expression == "sphere"
+
+  # set_parameter auto-expands bounds when value exceeds existing max, and rejects NaN / bad bounds
+  state.set_parameter("radius", min=10.0, max=60.0)
+  out = state.set_parameter("radius", value=120.0)
+  assert out["setting"]["value"] == pytest.approx(120.0)
+  assert out["setting"]["max"] >= 120.0
+  with pytest.raises(AssessmentError):
+    state.set_parameter("radius", value=float("nan"))
+  with pytest.raises(AssessmentError):
+    state.set_parameter("radius", min=80.0, max=20.0)
+
+  # set_polydispersity / set_q_range / run_fit validation
+  with pytest.raises(AssessmentError):
+    state.set_polydispersity("radius", width=1.5)
+  with pytest.raises(AssessmentError):
+    state.set_polydispersity("radius", width=0.1, distribution="bogus")
+  before_q_range = dict(state.q_range)
+  before_active = state.data_info["points_active"]
+  with pytest.raises(AssessmentError, match="at least 5"):
+    state.set_q_range(q_min=0.24, q_max=0.25)
+  assert state.q_range == before_q_range
+  assert state.data_info["points_active"] == before_active
+  with pytest.raises(AssessmentError):
+    state.run_fit(method="bogus_method")
+
+  # set_model splits form@sf and clears stale last_fit; regression guard restores best fit
+  state.set_model("cylinder@hardsphere")
+  assert state.current_expression == "cylinder@hardsphere"
+  assert state.last_fit is None
+  reverted = state.restore_best_if_regressed()
+  assert reverted is not None
+  assert reverted["reverted_from"] == "cylinder@hardsphere"
+  assert reverted["reverted_from_chisq"] is None
+  assert state.current_expression == "sphere"
+  assert state.last_fit is not None
+
+  # Slit resolution is preserved in _build_fitter
+  q = np.geomspace(0.01, 0.2, 25)
+  slit = Data1D(x=q, y=np.ones_like(q), dy=0.05 * np.ones_like(q))
+  slit.dxl = 0.02 * np.ones_like(q)
+  fitter = _build_fitter(slit, "sphere", None, {})
+  assert fitter.data.dxl is not None
+  assert np.allclose(fitter.data.dxl, 0.02)
+  assert getattr(fitter, "resolution_mode", None) != "none"

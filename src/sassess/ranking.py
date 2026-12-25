@@ -426,11 +426,32 @@ def alternative_starts(
   return starts
 
 
-def needed_scale(fitter: IQuana) -> float | None:
-  """Return the weighted least-squares scale ignoring bounds."""
+def _clamp_to_bounds(value: float, low: Any, high: Any) -> float:
+  """Clamp ``value`` inside finite parameter bounds without generating NaN on inf bounds."""
+  low_f = float(low) if low is not None else -math.inf
+  high_f = float(high) if high is not None else math.inf
+  if math.isfinite(low_f) and math.isfinite(high_f) and high_f > low_f:
+    margin = 1e-6 * (high_f - low_f)
+    return min(max(value, low_f + margin), high_f - margin)
+  if math.isfinite(low_f):
+    eps = max(1e-6 * abs(low_f), 1e-12)
+    value = max(value, low_f + eps)
+  if math.isfinite(high_f):
+    eps = max(1e-6 * abs(high_f), 1e-12)
+    value = min(value, high_f - eps)
+  return value
+
+
+def _linear_scale_background(
+  fitter: IQuana, *, fix_scale: bool = False, fix_background: bool = False
+) -> tuple[float, float] | None:
+  """Weighted least-squares solve for (scale, background) at current structural params."""
   if "scale" not in fitter.params or "background" not in fitter.params:
     return None
+  if fix_scale and fix_background:
+    return None
   current = float(fitter.params["scale"]["value"] or 0.0)
+  current_bg = float(fitter.params["background"]["value"] or 0.0)
   if current <= 0:
     return None
   arrays = active_arrays(fitter.data)
@@ -439,7 +460,7 @@ def needed_scale(fitter: IQuana) -> float | None:
     theory = theory[arrays["index"]]
   if theory.shape != arrays["q"].shape:
     return None
-  unit = (theory - float(fitter.params["background"]["value"])) / current
+  unit = (theory - current_bg) / current
   weight = (
     1.0 / arrays["di"]
     if "di" in arrays
@@ -448,55 +469,69 @@ def needed_scale(fitter: IQuana) -> float | None:
   finite = np.isfinite(unit) & np.isfinite(weight) & (weight > 0)
   if int(np.sum(finite)) < 3 or not np.any(unit[finite] != 0):
     return None
-  design = np.c_[unit[finite], np.ones(int(np.sum(finite)))] * weight[finite, None]
-  (scale, _), *_ = np.linalg.lstsq(
-    design, arrays["i"][finite] * weight[finite], rcond=None
-  )
-  return float(scale) if math.isfinite(scale) else None
-
-
-def solve_scale_background(fitter: IQuana, *, keep_bounds: bool = False) -> None:
-  """Solve linearly for scale and background at the current structural parameters."""
-  if "scale" not in fitter.params or "background" not in fitter.params:
-    return
-  current_scale = float(fitter.params["scale"]["value"] or 0.0)
-  if current_scale <= 0:
-    return
-  arrays = active_arrays(fitter.data)
-  theory = np.asarray(fitter.calculate(), dtype=float)
-  if theory.shape == arrays["index"].shape:
-    theory = theory[arrays["index"]]
-  if theory.shape != arrays["q"].shape:
-    return
-  unit = (theory - float(fitter.params["background"]["value"])) / current_scale
-  weight = (
-    1.0 / arrays["di"]
-    if "di" in arrays
-    else 1.0 / np.maximum(np.abs(arrays["i"]), 1e-30)
-  )
-  finite = np.isfinite(unit) & np.isfinite(weight) & (weight > 0)
-  if int(np.sum(finite)) < 3 or not np.any(unit[finite] != 0):
-    return
+  if fix_background:
+    u = unit[finite] * weight[finite]
+    y = (arrays["i"][finite] - current_bg) * weight[finite]
+    denom = float(np.dot(u, u))
+    if denom <= 0:
+      return None
+    scale = float(np.dot(u, y) / denom)
+    return (scale, current_bg) if math.isfinite(scale) else None
+  if fix_scale:
+    w2 = weight[finite] ** 2
+    background = float(
+      np.sum(w2 * (arrays["i"][finite] - current * unit[finite])) / np.sum(w2)
+    )
+    return (current, background) if math.isfinite(background) else None
   design = np.c_[unit[finite], np.ones(int(np.sum(finite)))] * weight[finite, None]
   (scale, background), *_ = np.linalg.lstsq(
     design, arrays["i"][finite] * weight[finite], rcond=None
   )
-  if not (math.isfinite(scale) and math.isfinite(background) and scale > 0):
+  if not (math.isfinite(scale) and math.isfinite(background)):
+    return None
+  return float(scale), float(background)
+
+
+def needed_scale(fitter: IQuana) -> float | None:
+  """Return the weighted least-squares scale ignoring bounds."""
+  solved = _linear_scale_background(fitter)
+  return None if solved is None else solved[0]
+
+
+def solve_scale_background(
+  fitter: IQuana,
+  *,
+  keep_bounds: bool = False,
+  fix_scale: bool = False,
+  fix_background: bool = False,
+) -> None:
+  """Solve linearly for free scale/background at the current structural parameters."""
+  if keep_bounds:
+    fix_scale = fix_scale or not bool(fitter.params.get("scale", {}).get("vary", True))
+    fix_background = fix_background or not bool(
+      fitter.params.get("background", {}).get("vary", True)
+    )
+  solved = _linear_scale_background(
+    fitter, fix_scale=fix_scale, fix_background=fix_background
+  )
+  if solved is None:
     return
+  scale, background = solved
+  if not fix_scale and scale <= 0:
+    return
+  updates: list[tuple[str, float]] = []
+  if not fix_scale:
+    updates.append(("scale", scale))
+  if not fix_background:
+    updates.append(("background", background))
   if not keep_bounds:
-    fitter.set_param("scale", value=float(scale))
-    fitter.set_param("background", value=float(background))
+    for name, value in updates:
+      fitter.set_param(name, value=value)
     return
-  high = fitter.params["scale"].get("max")
-  if high is not None and scale > float(high):
-    scale = float(high)
-  for name, value in (("scale", float(scale)), ("background", float(background))):
+  for name, value in updates:
     row = fitter.params[name]
-    low, hi = row.get("min"), row.get("max")
-    if low is not None and hi is not None:
-      span = float(hi) - float(low)
-      value = min(max(value, float(low) + 1e-6 * span), float(hi) - 1e-6 * span)
-    fitter.set_param(name, value=value)
+    clamped = _clamp_to_bounds(value, row.get("min"), row.get("max"))
+    fitter.set_param(name, value=clamped)
 
 
 def rescale_contrast(fitter: IQuana) -> None:
@@ -522,11 +557,8 @@ def rescale_contrast(fitter: IQuana) -> None:
   for name in free_slds:
     row = fitter.params[name]
     value = solvent + (float(row["value"]) - solvent) * factor
-    low, high = row.get("min"), row.get("max")
-    if low is not None and high is not None:
-      span = float(high) - float(low)
-      value = min(max(value, float(low) + 1e-6 * span), float(high) - 1e-6 * span)
-    fitter.set_param(name, value=value)
+    clamped = _clamp_to_bounds(value, row.get("min"), row.get("max"))
+    fitter.set_param(name, value=clamped)
 
 
 def fit_contrast_instead_of_scale(

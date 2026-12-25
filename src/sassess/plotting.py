@@ -67,8 +67,11 @@ def render_fit_bytes(
   arrays = active_arrays(data)
   q, intensity = arrays["q"], arrays["i"]
   di = arrays.get("di")
+  theory = np.asarray(theory, dtype=float)
   if theory.shape == arrays["index"].shape:
     theory = theory[arrays["index"]]
+  if theory.shape != q.shape:
+    theory = np.full(q.shape, np.nan, dtype=float)
   order = np.argsort(q)
   q, intensity, theory = q[order], intensity[order], theory[order]
   di_ord = di[order] if di is not None else None
@@ -200,7 +203,14 @@ def render_series_bytes(
     arrays = active_arrays(data)
     q, intensity = arrays["q"], arrays["i"]
     di = arrays.get("di")
-    arr = theory[arrays["index"]] if theory.shape == arrays["index"].shape else theory
+    theory_arr = np.asarray(theory, dtype=float)
+    arr = (
+      theory_arr[arrays["index"]]
+      if theory_arr.shape == arrays["index"].shape
+      else theory_arr
+    )
+    if arr.shape != q.shape:
+      arr = np.full(q.shape, np.nan, dtype=float)
     order = np.argsort(q)
     q, intensity, arr = q[order], intensity[order], arr[order]
     di_ord = di[order] if di is not None else None
@@ -250,8 +260,11 @@ def _plotly_fit_html(
   arrays = active_arrays(data)
   q, intensity = arrays["q"], arrays["i"]
   di = arrays.get("di")
+  theory = np.asarray(theory, dtype=float)
   if theory.shape == arrays["index"].shape:
     theory = theory[arrays["index"]]
+  if theory.shape != q.shape:
+    theory = np.full(q.shape, np.nan, dtype=float)
   order = np.argsort(q)
   q, intensity, theory = q[order], intensity[order], theory[order]
   di_ord = di[order] if di is not None else None
@@ -259,12 +272,13 @@ def _plotly_fit_html(
   fig = make_subplots(
     rows=2, cols=1, shared_xaxes=True, row_heights=[0.72, 0.28], vertical_spacing=0.06
   )
+  pos = intensity > 0
   fig.add_trace(
     go.Scatter(
-      x=q,
-      y=intensity,
+      x=q[pos],
+      y=intensity[pos],
       error_y=(
-        {"type": "data", "array": di_ord, "width": 0, "thickness": 1}
+        {"type": "data", "array": di_ord[pos], "width": 0, "thickness": 1}
         if di_ord is not None
         else None
       ),
@@ -275,9 +289,14 @@ def _plotly_fit_html(
     row=1,
     col=1,
   )
+  valid_t = np.isfinite(theory) & (theory > 0)
   fig.add_trace(
     go.Scatter(
-      x=q, y=theory, mode="lines", name=model, line={"width": 2, "color": _PALETTE[0]}
+      x=q[valid_t],
+      y=theory[valid_t],
+      mode="lines",
+      name=model,
+      line={"width": 2, "color": _PALETTE[0]},
     ),
     row=1,
     col=1,
@@ -287,10 +306,19 @@ def _plotly_fit_html(
     if di_ord is not None
     else (intensity - theory) / np.maximum(np.abs(theory), 1e-30)
   )
+  finite_r = np.isfinite(resid)
+  fig.add_hline(
+    y=0.0,
+    line_dash="dash",
+    line_color="#666666",
+    line_width=1,
+    row=2,  # type: ignore[arg-type]
+    col=1,  # type: ignore[arg-type]
+  )
   fig.add_trace(
     go.Scatter(
-      x=q,
-      y=resid,
+      x=q[finite_r],
+      y=resid[finite_r],
       mode="markers",
       name="Residuals",
       marker={"size": 4, "color": _PALETTE[0]},
@@ -329,12 +357,13 @@ def _plotly_candidates_html(
   q, intensity = q[order], intensity[order]
   di_ord = di[order] if di is not None else None
   fig = go.Figure()
+  pos = intensity > 0
   fig.add_trace(
     go.Scatter(
-      x=q,
-      y=intensity,
+      x=q[pos],
+      y=intensity[pos],
       error_y=(
-        {"type": "data", "array": di_ord, "width": 0, "thickness": 1}
+        {"type": "data", "array": di_ord[pos], "width": 0, "thickness": 1}
         if di_ord is not None
         else None
       ),
@@ -347,10 +376,12 @@ def _plotly_candidates_html(
     arr = theory[arrays["index"]] if theory.shape == arrays["index"].shape else theory
     if arr.shape != q.shape:
       continue
+    arr_ord = arr[order]
+    valid = np.isfinite(arr_ord) & (arr_ord > 0)
     fig.add_trace(
       go.Scatter(
-        x=q,
-        y=arr[order],
+        x=q[valid],
+        y=arr_ord[valid],
         mode="lines",
         name=label,
         line={"width": 2.2 if is_best else 1.2, "color": _PALETTE[idx % len(_PALETTE)]},
@@ -384,25 +415,42 @@ def _plotly_series_html(
   for idx, (label, data, theory) in enumerate(datasets):
     arrays = active_arrays(data)
     q, intensity = arrays["q"], arrays["i"]
-    arr = theory[arrays["index"]] if theory.shape == arrays["index"].shape else theory
+    di = arrays.get("di")
+    theory_arr = np.asarray(theory, dtype=float)
+    arr = (
+      theory_arr[arrays["index"]]
+      if theory_arr.shape == arrays["index"].shape
+      else theory_arr
+    )
+    if arr.shape != q.shape:
+      arr = np.full(q.shape, np.nan, dtype=float)
     order = np.argsort(q)
+    q_ord, i_ord, arr_ord = q[order], intensity[order], arr[order]
+    di_ord = di[order] if di is not None else None
     shift = 10.0**idx
     color = _PALETTE[idx % len(_PALETTE)]
     tag = f"{label}" + (f" (×10^{idx})" if idx else "")
+    pos = i_ord > 0
     fig.add_trace(
       go.Scatter(
-        x=q[order],
-        y=intensity[order] * shift,
+        x=q_ord[pos],
+        y=i_ord[pos] * shift,
+        error_y=(
+          {"type": "data", "array": di_ord[pos] * shift, "width": 0, "thickness": 1}
+          if di_ord is not None
+          else None
+        ),
         mode="markers",
         name=f"{tag} data",
         marker={"size": 4, "color": color},
         showlegend=False,
       )
     )
+    valid = np.isfinite(arr_ord) & (arr_ord > 0)
     fig.add_trace(
       go.Scatter(
-        x=q[order],
-        y=arr[order] * shift,
+        x=q_ord[valid],
+        y=arr_ord[valid] * shift,
         mode="lines",
         name=tag,
         line={"width": 2, "color": color},

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +30,7 @@ INSTALL_HINT = (
 _CACHED_SESSION: Any = None
 _CACHED_GUESSER: Any = None
 _DATASET_COUNTER = 0
+_GUESSER_LOCK = threading.Lock()
 
 
 class GuessUnavailable(RuntimeError):
@@ -130,13 +132,14 @@ def _start(values: dict[str, Any]) -> dict[str, Any]:
 def _get_guesser() -> tuple[Any, Any]:
   """Return a process-cached (Session, Guesser) pair so batch runs load once."""
   global _CACHED_SESSION, _CACHED_GUESSER
-  if _CACHED_GUESSER is None or _CACHED_SESSION is None:
-    from sassafras.backend import Session  # pyright: ignore[reportMissingImports]
-    from sassafras.guess import Guesser  # pyright: ignore[reportMissingImports]
+  with _GUESSER_LOCK:
+    if _CACHED_GUESSER is None or _CACHED_SESSION is None:
+      from sassafras.backend import Session  # pyright: ignore[reportMissingImports]
+      from sassafras.guess import Guesser  # pyright: ignore[reportMissingImports]
 
-    _CACHED_SESSION = Session()
-    _CACHED_GUESSER = Guesser(_CACHED_SESSION)
-  return _CACHED_SESSION, _CACHED_GUESSER
+      _CACHED_SESSION = Session()
+      _CACHED_GUESSER = Guesser(_CACHED_SESSION)
+    return _CACHED_SESSION, _CACHED_GUESSER
 
 
 def _release_dataset(session: Any, dataset_id: str) -> None:
@@ -176,8 +179,9 @@ def suggest_models(
   from sassafras.backend import UserError  # pyright: ignore[reportMissingImports]
 
   session, guesser = _get_guesser()
-  _DATASET_COUNTER += 1
-  dataset_id = f"d{_DATASET_COUNTER}"
+  with _GUESSER_LOCK:
+    _DATASET_COUNTER += 1
+    dataset_id = f"d{_DATASET_COUNTER}"
   dataset = _sassafras_dataset(data, dataset_id=dataset_id)
   session.datasets[dataset.id] = dataset
   try:

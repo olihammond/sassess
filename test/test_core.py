@@ -8,10 +8,13 @@ from sasdata.dataloader.data_info import Data1D
 
 from sassess.data import (
   AssessmentError,
+  clean_invalid_points,
   deserialize_data,
   drop_points_without_uncertainty,
   inspect_data,
   load_example,
+  load_file,
+  resolution_type,
   serialize_data,
 )
 from sassess.diagnostics import (
@@ -20,6 +23,7 @@ from sassess.diagnostics import (
   describe_features,
   residual_diagnostics,
 )
+from sassess.notebook import build_notebook, data_csv
 from sassess.plotting import (
   fit_figure_html,
   html_figures_mode,
@@ -33,6 +37,7 @@ from sassess.ranking import (
   parse_parameter_bounds,
   rank_candidates,
   scale_limit,
+  solve_scale_background,
   split_models,
   validate_parameter_constraints,
 )
@@ -223,3 +228,100 @@ def test_guess_sequential_datasets_with_different_lengths_do_not_collide() -> No
   assert r1["points_used"] == 130
   assert r2["points_used"] == 120
   assert r2["suggestions"]
+
+
+def test_clean_invalid_points_slit_resolution_and_peak_slope(tmp_path) -> None:
+  # Q <= 0 and non-finite Q/I points are filtered cleanly
+  raw = Data1D(
+    x=np.array([0.0, -0.01, 0.01, 0.02, 0.03, 0.04, 0.05, np.nan]),
+    y=np.array([1.0, 1.0, 10.0, np.nan, 8.0, 6.0, 4.0, 2.0]),
+    dy=np.full(8, 0.1),
+  )
+  cleaned, removed = clean_invalid_points(raw)
+  assert removed == 4
+  assert len(cleaned.x) == 4
+
+  # load_file rejects files with fewer than 5 valid points
+  tiny = tmp_path / "tiny.csv"
+  tiny.write_text("Q,I,dI\n0.0,10,0.1\n0.01,9,0.1\n0.02,8,0.1\n", encoding="utf-8")
+  with pytest.raises(AssessmentError, match="at least 5"):
+    load_file(tiny)
+
+  # Slit resolution is detected and does not trigger an unsmeared-data hint
+  q = np.geomspace(0.01, 0.2, 30)
+  slit = Data1D(x=q, y=np.ones_like(q), dy=0.05 * np.ones_like(q))
+  slit.dxl = 0.02 * np.ones_like(q)
+  assert resolution_type(slit) == "slit"
+  slit_features = describe_features(slit)
+  assert not any("No Q-resolution" in hint for hint in slit_features["hints"])
+
+  # Rising low-Q points before a correlation peak should not corrupt decay_log_slope
+  q_pk = np.geomspace(0.005, 0.3, 80)
+  i_pk = (
+    1.0
+    + 20.0 * np.exp(-0.5 * ((q_pk - 0.04) / 0.012) ** 2)
+    + 2.0 / (1.0 + (q_pk / 0.05) ** 3)
+  )
+  feats = describe_features(Data1D(x=q_pk, y=i_pk, dy=0.02 * i_pk))
+  assert feats["peak"] is not None
+  assert feats["decay_log_slope"] is not None
+  assert feats["decay_log_slope"] < -1.0
+
+
+def test_solve_scale_background_handles_infinite_bounds() -> None:
+  from iquana import IQuana
+
+  data = _synthetic_sphere_data()
+  fitter = IQuana()
+  fitter.set_data(data)
+  fitter.set_model("sphere")
+  fitter.set_resolution("none")
+  fitter.set_param("radius", value=50.0)
+  fitter.set_param("sld", value=1.0)
+  fitter.set_param("sld_solvent", value=6.0)
+  # Default IQuana background max is +inf; keep_bounds=True must never produce NaN
+  assert not np.isfinite(fitter.params["background"]["max"])
+  solve_scale_background(fitter, keep_bounds=True)
+  scale = fitter.params["scale"]["value"]
+  bg = fitter.params["background"]["value"]
+  assert np.isfinite(scale) and scale > 0
+  assert np.isfinite(bg) and bg >= 0
+
+
+def test_notebook_export_handles_none_bounds_and_slit_resolution() -> None:
+  analysis = {
+    "data": {
+      "label": "slit_sample",
+      "arrays": {
+        "x": [0.01, 0.02, 0.03, 0.04, 0.05],
+        "y": [10.0, 8.0, 6.0, 4.0, 2.0],
+        "dy": [0.1, None, 0.1, 0.1, 0.1],
+        "dx": None,
+        "dxl": [0.02, 0.02, 0.02, 0.02, 0.02],
+        "dxw": None,
+      },
+    },
+    "resolution": {"mode": "data"},
+    "weighting": {"mode": "dI"},
+    "fit_range": {"qmin": 0.01, "qmax": 0.05},
+    "configuration": {
+      "model_name": "sphere",
+      "params": {
+        "scale": {"value": 0.1, "min": 0.0, "max": None, "vary": True},
+        "background": {"value": 0.01, "min": 0.0, "max": None, "vary": True},
+        "radius": {"value": 50.0, "min": 1.0, "max": 500.0, "vary": True},
+      },
+    },
+    "result": {"method": "lm"},
+  }
+  csv_text = data_csv(analysis)
+  assert csv_text.splitlines()[0] == "Q_invA,I,dI"
+  assert "None" not in csv_text
+  assert ",nan" in csv_text
+
+  bundle = build_notebook(analysis, title="Slit Sample", stem="slit_sample")
+  all_src = "\n".join(cell["source"] for cell in bundle["notebook"]["cells"])
+  assert "fitter.data.dxl =" in all_src
+  assert "set_resolution('data')" in all_src
+  assert "max=None" not in all_src
+  assert "max(int(sel.sum()) - n_free, 1)" in all_src
